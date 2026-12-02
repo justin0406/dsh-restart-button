@@ -243,6 +243,17 @@ macOS 的 `TMPDIR` 在 `argv` 里是 `/var/folders/...`，而 `import.meta.url` 
 
 ## 变更记录
 
+### 2.4.0
+
+- **Windows 路径边界**：`appRootPrefix` 现在包含尾部分隔符，`C:\Apps\DSH-old` 不再被误判为 DSH 进程。
+- **进程表 null 安全**：「已有实例」检查区分 `null`（不可读）与 `0`（已退出），不可读时返回失败而非误报成功。
+- **UTF-8 chunk 解码**：`runCapture` 用 `setEncoding('utf8')` 修复跨 chunk 多字节字符截断。
+- **树清扫完整性**：`stopTree` 合并首次快照存活 PID 到 SIGKILL 清扫；leftover sweep 先 stopTree 再杀 host。
+- **客户端竞态安全**：操作代际计数器丢弃弹窗关闭后的迟到响应；轮询和慢提示定时器在 reset/close 时清理。
+- **Locale 订阅稳定性**：`useSyncExternalStore` 直接传 `subscribe` 引用，消除重订阅抖动。
+- **窗口恢复 null 防护**：进程表不可读时跳过窗口恢复。
+- **Target 解析失败清理**：格式错误或非对象 target 文件在退出前删除；直接入口处理 promise rejection。
+
 ### 2.3.4
 
 - 两条 bridge 路由现在会先过 `ctx.connection.requestRejection`：只有 DSH 连接层认可的请求才会

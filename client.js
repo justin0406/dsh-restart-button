@@ -92,7 +92,21 @@ window.__ModuleLoader__.load({
     }
     const snapshot = () => store
 
-    const reset = () => patch({ open: false, phase: 'idle', status: null, error: null, errorDetail: null, slow: false })
+    // Generation counter: every reset/openDialog/requestRestart bumps it, so
+    // stale async responses from a previous operation are silently discarded.
+    let generation = 0
+    let pollTimer = null
+    let slowTimer = null
+    const clearTimers = () => {
+      if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null }
+      if (slowTimer !== null) { clearTimeout(slowTimer); slowTimer = null }
+    }
+
+    const reset = () => {
+      generation += 1
+      clearTimers()
+      patch({ open: false, phase: 'idle', status: null, error: null, errorDetail: null, slow: false })
+    }
 
     /* ---------------------------------------------------------------- bridge */
 
@@ -131,9 +145,10 @@ window.__ModuleLoader__.load({
       return typeof message === 'string' && message !== '' ? message : t('error.generic')
     }
 
-    const watchForReplacement = (t, previousHostPid) => {
+    const watchForReplacement = (t, previousHostPid, gen) => {
       const startedAt = Date.now()
       const tick = async () => {
+        if (gen !== generation) return // operation was cancelled
         if (Date.now() - startedAt > RELOAD_TIMEOUT_MS) {
           patch({ phase: 'error', error: t('error.reloadTimeout'), errorDetail: 'restart/reload-timeout', slow: false })
           return
@@ -146,30 +161,30 @@ window.__ModuleLoader__.load({
             return
           }
         } catch {}
-        setTimeout(tick, POLL_MS)
+        pollTimer = setTimeout(tick, POLL_MS)
       }
-      setTimeout(tick, POLL_MS)
+      pollTimer = setTimeout(tick, POLL_MS)
     }
 
     const requestRestart = async (t) => {
+      const gen = ++generation
+      clearTimers()
       const previousHostPid = store.status?.hostPid ?? null
-      // The token comes from the `status` probe the dialog already made; the
-      // host refuses a restart that does not echo it back.
       const token = store.status?.token
       patch({ phase: 'starting', error: null, errorDetail: null, slow: false })
       let result
       try {
         result = await callBridge('restart', { token })
       } catch {
+        if (gen !== generation) return
         patch({ phase: 'error', error: t('error.generic'), errorDetail: 'network', slow: false })
         return
       }
+      if (gen !== generation) return // user closed the dialog while we waited
       if (result.status !== 202 && result.status !== 200) {
         patch({ phase: 'error', error: describeFailure(t, result), errorDetail: result.body?.error?.code ?? null, slow: false })
         return
       }
-      // A dry run answers 200 with `accepted: false` and a plan; nothing was
-      // restarted, so waiting for a new host would just time out.
       if (result.body?.value?.dryRun === true && result.body?.value?.accepted !== true) {
         patch({
           phase: 'error',
@@ -180,16 +195,20 @@ window.__ModuleLoader__.load({
         return
       }
       patch({ phase: 'waiting' })
-      setTimeout(() => {
+      slowTimer = setTimeout(() => {
+        if (gen !== generation) return
         if (store.phase === 'waiting') patch({ slow: true })
       }, SLOW_HINT_MS)
-      watchForReplacement(t, previousHostPid)
+      watchForReplacement(t, previousHostPid, gen)
     }
 
     const openDialog = async (t) => {
+      const gen = ++generation
+      clearTimers()
       patch({ open: true, phase: 'checking', status: null, error: null, errorDetail: null, slow: false })
       try {
         const result = await callBridge('status', {})
+        if (gen !== generation) return
         const value = result.body?.value
         if (result.status !== 200 || value === undefined) {
           patch({ phase: 'error', error: describeFailure(t, result), errorDetail: result.body?.error?.code ?? null })
@@ -197,6 +216,7 @@ window.__ModuleLoader__.load({
         }
         patch({ status: value, phase: 'confirm' })
       } catch {
+        if (gen !== generation) return
         patch({ phase: 'error', error: t('error.generic'), errorDetail: 'network' })
       }
     }
@@ -243,11 +263,7 @@ window.__ModuleLoader__.load({
     }
 
     const FooterAction = (props) => {
-      useSyncExternalStore(
-        (listener) => ctxLocale.subscribe(listener),
-        () => ctxLocale.getSnapshot().active,
-        () => ctxLocale.getSnapshot().active,
-      )
+      useSyncExternalStore(ctxLocale.subscribe, () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
       const state = useSyncExternalStore(subscribe, snapshot, snapshot)
       const t = ctxLocale.bind(NS)
       const compact = props?.wide === false
@@ -324,11 +340,7 @@ window.__ModuleLoader__.load({
       )
 
     const Dialog = () => {
-      useSyncExternalStore(
-        (listener) => ctxLocale.subscribe(listener),
-        () => ctxLocale.getSnapshot().active,
-        () => ctxLocale.getSnapshot().active,
-      )
+      useSyncExternalStore(ctxLocale.subscribe, () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
       const state = useSyncExternalStore(subscribe, snapshot, snapshot)
       const t = ctxLocale.bind(NS)
       const open = state.open === true

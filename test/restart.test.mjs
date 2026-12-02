@@ -153,7 +153,19 @@ console.log('ok: relaunch and LaunchServices environments are sanitised')
 
 assert.equal(restart.appRootPrefix('/Applications/DeepSeek Harness.app', 'darwin'), '/Applications/DeepSeek Harness.app/Contents/')
 assert.equal(restart.appRootPrefix('/Applications/DeepSeek Harness.app/', 'darwin'), '/Applications/DeepSeek Harness.app/Contents/')
-assert.equal(restart.appRootPrefix('C:\\App\\DSH.exe', 'win32'), 'C:\\App')
+assert.equal(restart.appRootPrefix('C:\\App\\DSH.exe', 'win32'), 'C:\\App\\')
+
+// Regression: the prefix must include a trailing separator so sibling
+// directories are not matched (e.g. DSH-old vs DSH).
+assert.equal(restart.appRootPrefix('C:\\App\\DSH.exe', 'win32'), 'C:\\App\\')
+const siblingTable = new Map([
+  [100, { ppid: 1, args: '', executable: 'C:\\App\\DSH.exe' }],
+  [200, { ppid: 1, args: '', executable: 'C:\\App-old\\unrelated.exe' }],
+])
+const siblingTarget = { appPath: 'C:\\App\\DSH.exe', mainBinary: 'C:\\App\\DSH.exe' }
+const siblingFound = restart.findAppProcesses(siblingTarget, siblingTable, 'win32')
+assert.deepEqual(siblingFound, [100])
+console.log('ok: app prefix has a boundary; sibling directories are excluded')
 console.log('ok: app root prefixes per platform')
 
 const macTarget = {

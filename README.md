@@ -273,6 +273,24 @@ silently and does nothing, which looks like "the button waits forever". The help
 
 ## Changelog
 
+### 2.4.0
+
+- **Windows path boundary**: `appRootPrefix` now includes the trailing separator, so
+  `C:\Apps\DSH-old\unrelated.exe` is no longer matched as a DSH process.
+- **Process table null safety**: the "already running" check distinguishes `null` (unreadable)
+  from `0` (gone); an unreadable table now fails the restart instead of reporting false success.
+- **UTF-8 chunk decoding**: `runCapture` uses `setEncoding('utf8')` so multi-byte characters
+  split across chunk boundaries are no longer corrupted to U+FFFD.
+- **Tree sweep completeness**: `stopTree` merges first-snapshot survivors into the SIGKILL sweep
+  so reparented children are not lost; leftover sweep runs `stopTree` before killing the host.
+- **Client race safety**: an operation-generation counter discards stale async responses after
+  the dialog is closed; polling and slow-hint timers are saved and cleared on reset/close.
+- **Locale subscribe stability**: `useSyncExternalStore` receives the raw `subscribe` function
+  instead of an inline arrow, eliminating re-subscription churn.
+- **Window restore null guard**: `focusRestoredWindow` skips when the process table is unreadable.
+- **Target cleanup on parse failure**: malformed or non-object target files are deleted before
+  the helper exits; the direct entry point handles promise rejections.
+
 ### 2.3.4
 
 - Both bridge routes now run through `ctx.connection.requestRejection` before anything else, so a

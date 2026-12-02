@@ -99,6 +99,7 @@ export function runCapture(command, args, timeoutMs = 15_000) {
       return
     }
     let out = ''
+    child.stdout?.setEncoding('utf8')
     let settled = false
     const finish = (value) => {
       if (settled) return
@@ -272,7 +273,9 @@ export function appRootPrefix(appPath, platform = PLATFORM) {
   if (platform === 'win32') {
     const normalized = raw.replace(/[\\/]+$/, '')
     const cut = Math.max(normalized.lastIndexOf('\\'), normalized.lastIndexOf('/'))
-    return cut > 0 ? normalized.slice(0, cut) : normalized
+    // Include the trailing separator so C:\Apps\DSH cannot match
+    // C:\Apps\DSH-old\unrelated.exe
+    return cut > 0 ? normalized.slice(0, cut + 1) : normalized + '\\'
   }
   const normalized = raw.replace(/[\\/]+$/, '')
   return `${normalized === '' ? raw : dirname(normalized)}`
@@ -413,7 +416,9 @@ export async function stopTree(rootPid, log = () => {}, { signal = 'SIGTERM', gr
   const quiet = await waitFor(async () => !(await pidAlive(rootPid)) && (await appTableQuiet(order)), graceMs)
   if (!quiet) {
     const second = await processTable()
-    const sweep = second === null ? [] : descendantOrder(second, rootPid)
+    const sweepSet = new Set(second === null ? [] : descendantOrder(second, rootPid))
+    for (const pid of order) if (pidAlive(pid)) sweepSet.add(pid)
+    const sweep = [...sweepSet]
     log(`process tree of ${rootPid} ignored ${signal}; killing ${sweep.length} process(es)`)
     for (const pid of sweep) signalPid(pid, 'SIGKILL')
     signalPid(rootPid, 'SIGKILL')
@@ -637,8 +642,8 @@ async function restartDesktop(target, log) {
     const leftovers = table === null ? [] : findAppProcesses(target, table)
     if (leftovers.length > 0) {
       const hostPid = target.hostPid
-      for (const pid of leftovers) signalPid(pid, 'SIGKILL')
       if (Number.isInteger(hostPid) && pidAlive(hostPid)) await stopTree(hostPid, log)
+      for (const pid of leftovers) if (pidAlive(pid)) signalPid(pid, 'SIGKILL')
       await waitFor(async () => (await appCount()) === 0, 4_000, 250)
     }
   }
@@ -655,7 +660,12 @@ async function restartDesktop(target, log) {
     // The "is an instance already up" check must not read a snapshot from
     // before the previous attempt died; a stale hit would skip the launch.
     invalidateTableCache()
-    if ((await mainProcessCount(target)) !== 0) {
+    const before = await mainProcessCount(target)
+    if (before === null) {
+      log('cannot check for a running instance: process table unreadable; not launching')
+      return 1
+    }
+    if (before > 0) {
       log('a live DSH instance already exists; nothing to launch')
       return 0
     }
@@ -682,7 +692,12 @@ async function restartDesktop(target, log) {
     log('falling back to the bundle identifier')
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       invalidateTableCache()
-      if ((await mainProcessCount(target)) !== 0) {
+      const beforeBundle = await mainProcessCount(target)
+      if (beforeBundle === null) {
+        log('cannot check for a running instance: process table unreadable; not launching')
+        return 1
+      }
+      if (beforeBundle > 0) {
         log('a live DSH instance already exists; nothing to launch')
         return 0
       }
@@ -794,6 +809,10 @@ async function focusRestoredWindow(target, log) {
   if (!IS_WINDOWS) return
   try {
     const table = await processTable()
+    if (table === null) {
+      log('window restore skipped: process table unreadable')
+      return
+    }
     const mains = findMainProcesses(target, table)
     const pid = mains[0]
     if (pid === undefined) return
@@ -843,6 +862,12 @@ export async function runHelper(targetPath) {
     target = JSON.parse(readFileSync(targetPath, 'utf8'))
   } catch (error) {
     process.stderr.write(`dsh-restart helper: cannot read target ${targetPath}: ${error?.message ?? error}\n`)
+    try { rmSync(targetPath, { force: true }) } catch {}
+    return 1
+  }
+  if (target === null || typeof target !== 'object') {
+    process.stderr.write(`dsh-restart helper: target ${targetPath} is not an object\n`)
+    try { rmSync(targetPath, { force: true }) } catch {}
     return 1
   }
   const log = createLogger(target.logPath)
@@ -898,5 +923,11 @@ if (isDirectRun()) {
     process.stderr.write('usage: node restart.mjs <target.json>\n')
     process.exit(2)
   }
-  runHelper(targetPath).then((code) => process.exit(code))
+  runHelper(targetPath).then(
+    (code) => process.exit(code),
+    (error) => {
+      process.stderr.write(`dsh-restart helper: ${error?.stack ?? error}\n`)
+      process.exit(1)
+    },
+  )
 }
