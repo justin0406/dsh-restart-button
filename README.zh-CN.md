@@ -243,6 +243,18 @@ macOS 的 `TMPDIR` 在 `argv` 里是 `/var/folders/...`，而 `import.meta.url` 
 
 ## 变更记录
 
+### 2.4.1
+
+- **Locale 订阅崩溃**：2.4.0 起 `useSyncExternalStore` 直接传 `ctx.locale.subscribe` 引用，类方法丢掉
+  `this` 后会在 slot 宿主里抛 `TypeError: Cannot read properties of undefined (reading 'listeners')`，
+  slot 渲染为空——按钮直接消失，宿主侧也没有任何日志。现在传 `subscribe.bind(ctx.locale)`：仍是
+  一次稳定引用，不会重订阅抖动。
+- **侧栏底部动作堆叠**：宿主把 `sidebar.footer.action` 渲染在不换行的 flex 行里，而 slot 包装层是
+  `display: contents`，两个整宽按钮会并排重叠。插件现在注入一段样式把该容器改成纵向堆叠；
+  非 DOM 环境空转，单测不受影响。
+- **与宿主自带底部按钮对齐**：按钮几何改为与宿主 footer action 一致（左右各 2px 内缩、12px 左内边距、
+  6px 图标间距、12px 圆角、14px/22px 文字），不再向侧栏边缘外溢 4px。
+
 ### 2.4.0
 
 - **Windows 路径边界**：`appRootPrefix` 现在包含尾部分隔符，`C:\Apps\DSH-old` 不再被误判为 DSH 进程。

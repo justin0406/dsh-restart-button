@@ -273,6 +273,21 @@ silently and does nothing, which looks like "the button waits forever". The help
 
 ## Changelog
 
+### 2.4.1
+
+- **Locale subscribe crash**: since 2.4.0 `useSyncExternalStore` received the raw
+  `ctx.locale.subscribe` reference, which drops `this` for that class method and throws
+  `TypeError: Cannot read properties of undefined (reading 'listeners')` inside the slot host.
+  The slot then renders nothing, so the button disappears with no host-side log at all. It now
+  receives `subscribe.bind(ctx.locale)`: still one stable reference, no re-subscription churn.
+- **Sidebar footer stacking**: the host renders `sidebar.footer.action` in a nowrap flex row and
+  the slot wrapper is `display: contents`, so two full-width occupants overlap side by side. The
+  plugin now injects a stylesheet that stacks the owning container; it is a no-op outside the DOM,
+  so the unit tests stay green.
+- **Aligned with the shell's own footer action**: the button matches the host footer action
+  geometry (2px side inset, 12px leading padding, 6px icon gap, 12px radius, 14px/22px label)
+  instead of bleeding 4px past the sidebar edge.
+
 ### 2.4.0
 
 - **Windows path boundary**: `appRootPrefix` now includes the trailing separator, so

@@ -263,7 +263,7 @@ window.__ModuleLoader__.load({
     }
 
     const FooterAction = (props) => {
-      useSyncExternalStore(ctxLocale.subscribe, () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
+      useSyncExternalStore(ctxLocale.subscribe.bind(ctxLocale), () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
       const state = useSyncExternalStore(subscribe, snapshot, snapshot)
       const t = ctxLocale.bind(NS)
       const compact = props?.wide === false
@@ -287,11 +287,16 @@ window.__ModuleLoader__.load({
           style: {
             ...plainButton,
             justifyContent: compact ? 'center' : 'flex-start',
-            gap: compact ? 0 : 8,
-            width: compact ? 36 : 'calc(100% + 4px)',
+            // Mirror the shell's own footer action geometry so both buttons line
+            // up: 42px row, 2px side inset, 12px leading padding, 6px icon gap,
+            // 12px radius. Width stays auto so the row stretches inside the
+            // stacked container without the old 4px bleed.
+            gap: compact ? 0 : 6,
+            width: compact ? 36 : 'auto',
             height: compact ? 36 : 42,
-            margin: compact ? '3px 0' : '4px -2px',
-            padding: compact ? 0 : '0 10px 0 8px',
+            margin: compact ? '3px 0' : '4px 2px',
+            padding: compact ? 0 : '0 9px 0 12px',
+            borderRadius: 12,
             opacity: busy ? 0.7 : 1,
           },
         },
@@ -302,8 +307,8 @@ window.__ModuleLoader__.load({
               'span',
               {
                 style: {
-                  fontSize: 13,
-                  lineHeight: '18px',
+                  fontSize: 14,
+                  lineHeight: '22px',
                   whiteSpace: 'nowrap',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
@@ -340,7 +345,7 @@ window.__ModuleLoader__.load({
       )
 
     const Dialog = () => {
-      useSyncExternalStore(ctxLocale.subscribe, () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
+      useSyncExternalStore(ctxLocale.subscribe.bind(ctxLocale), () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
       const state = useSyncExternalStore(subscribe, snapshot, snapshot)
       const t = ctxLocale.bind(NS)
       const open = state.open === true
@@ -488,6 +493,22 @@ window.__ModuleLoader__.load({
             offEn()
           }
         }, 'dsh-restart: dictionaries')
+
+        // The host renders sidebar footer actions in a nowrap flex row, and the
+        // slot wrapper itself is `display: contents`, so two full-width
+        // occupants land side by side and overlap. Stack the owning container.
+        ctx.effect(() => {
+          // Non-DOM hosts (the unit tests, plain node) must stay a no-op.
+          if (typeof document === 'undefined') return () => {}
+          const style = document.createElement('style')
+          style.dataset.plugin = 'dsh-restart-button'
+          style.dataset.pluginCss = 'dsh-restart-button/sidebar-footer-stack.module.css'
+          style.textContent =
+            'div:has(> [data-slot="sidebar.footer.action"]),'
+            + '[data-slot="sidebar.footer.action"]{flex-direction:column;align-items:stretch}'
+          document.head.appendChild(style)
+          return () => style.remove()
+        }, 'dsh-restart: footer stack')
 
         ctx.slots.inject('sidebar.footer.action', () =>
           ctx.slots.register(
