@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url'
 
 export const inject = ['webServer', 'connection']
 
-export const PLUGIN_NAME = 'dsh-restart-button'
+const PLUGIN_NAME = 'dsh-restart-button'
 const ROUTE_PREFIX = '/api/dsh-restart'
 const DEFAULT_APP_ID = 'com.deepseek.dsh'
 const MIN_DELAY_MS = 200
@@ -117,7 +117,7 @@ export function isLoopbackAddress(address) {
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost'
 }
 
-export function entryFromArgv(argv) {
+function entryFromArgv(argv) {
   for (const argument of argv.slice(1)) {
     if (typeof argument !== 'string' || argument === '') continue
     if (argument.startsWith('-') || /^\d+$/.test(argument)) continue
@@ -131,7 +131,7 @@ function stripContentsMacOS(execPath) {
   return match === null ? undefined : match[1]
 }
 
-export function readPlistString(appPath, key) {
+function readPlistString(appPath, key) {
   try {
     const text = readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8')
     const match = new RegExp(`<key>${key}</key>\\s*<string>([^<]+)</string>`).exec(text)
@@ -252,7 +252,7 @@ export function nodeModeVariables(env) {
   return found
 }
 
-export function describeTarget(target) {
+function describeTarget(target) {
   return {
     supported: target.mode !== undefined,
     mode: target.mode ?? null,
@@ -393,7 +393,7 @@ function ensureHelperScript() {
  * bound. Only files older than a week are touched, so a restart that is still
  * in flight is never disturbed.
  */
-export function sweepHelperDirectory(directory = HELPER_DIRECTORY, maxAgeMs = TEMP_MAX_AGE_MS) {
+function sweepHelperDirectory(directory = HELPER_DIRECTORY, maxAgeMs = TEMP_MAX_AGE_MS) {
   let entries
   try {
     entries = readdirSync(directory)

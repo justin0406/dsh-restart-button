@@ -7,7 +7,7 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./restart.mjs": "./restart.mjs",
+    "./restart": "./restart.mjs",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
@@ -19,8 +19,11 @@
     "locale/en.json",
     "locale/zh.json",
     "icon.svg",
+    "docs",
     "README.md",
-    "README.zh-CN.md"
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md"
   ],
   "dsh": {
     "bundle": {

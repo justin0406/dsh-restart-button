@@ -17,11 +17,11 @@ import { dirname, join } from 'node:path'
 import { platform as osPlatform, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
-export const PLATFORM = osPlatform()
-export const IS_WINDOWS = PLATFORM === 'win32'
-export const IS_MAC = PLATFORM === 'darwin'
+const PLATFORM = osPlatform()
+const IS_WINDOWS = PLATFORM === 'win32'
+const IS_MAC = PLATFORM === 'darwin'
 /** Platforms this helper can drive; the host half refuses everything else. */
-export const SUPPORTED_PLATFORMS = new Set(['darwin', 'win32'])
+const SUPPORTED_PLATFORMS = new Set(['darwin', 'win32'])
 
 const numberFromEnv = (name, fallback) => {
   const raw = process.env[name]
@@ -43,7 +43,7 @@ export const CONFIRM_MS = numberFromEnv('DSH_RESTART_CONFIRM_MS', 3_000)
 export const LAUNCH_WAIT_MS = numberFromEnv('DSH_RESTART_LAUNCH_WAIT_MS', 15_000)
 export const LAUNCH_TRIES = numberFromEnv('DSH_RESTART_LAUNCH_TRIES', 4)
 /** How long a process may take to exit after we ask it to. */
-export const PROCESS_WAIT_MS = numberFromEnv('DSH_RESTART_PROCESS_WAIT_MS', 20_000)
+const PROCESS_WAIT_MS = numberFromEnv('DSH_RESTART_PROCESS_WAIT_MS', 20_000)
 /** On Windows a plain window close only hides DSH to the tray; force it down after this. */
 export const QUIT_GRACE_MS = numberFromEnv('DSH_RESTART_QUIT_GRACE_MS', 8_000)
 export const POLL_MS = 120
@@ -188,7 +188,7 @@ export function createTableCache(fetch, ttlMs = TABLE_CACHE_MS, now = Date.now) 
 const windowsTableCache = createTableCache(() => rawProcessTable('win32', runCapture))
 
 /** Invalidate the Windows table cache after killing something. */
-export function invalidateTableCache() {
+function invalidateTableCache() {
   windowsTableCache.invalidate()
 }
 

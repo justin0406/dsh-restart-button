@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "重启 DSH",
-    "description": "在侧边栏底部加一个一键重启按钮：请求 DeepSeek Harness 退出后自动重新打开。"
+    "description": "在侧边栏底部「设置」按钮旁加一个「重启」按钮。点击后弹出确认框，确认后请求 DeepSeekRuntime 退出，并以干净环境重新拉起。支持桌面应用与 `dsh web`，平台仅限 macOS 和 Windows——Linux 上按钮会提示不支持平台且不做任何动作。重启会中断当前会话；以随机端口启动的 `dsh web` 重启后地址会变。关闭本插件后按钮消失，其他行为不变。",
+    "detail": "docs/DETAIL.zh.md"
   }
 }

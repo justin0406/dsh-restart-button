@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Restart DSH",
-    "description": "Adds a one-click restart button to the sidebar footer: it asks DeepSeek Harness to quit and relaunches the app."
+    "description": "Adds a Restart button beside Settings at the bottom of the sidebar. Clicking it opens a confirmation dialog; confirming asks DeepSeekRuntime to quit and relaunches it in a clean environment. Works in the desktop app and in `dsh web`, on macOS and Windows only — on Linux the button reports an unsupported platform and does nothing. Restarting interrupts the current session, and a `dsh web` started on a random port comes back on a different address. Turning the plugin off removes the button; nothing else changes.",
+    "detail": "docs/DETAIL.md"
   }
 }
