@@ -239,7 +239,12 @@ try {
 
 // 2.2.1: the helper is spawned by the very host it has to kill, so taskkill /T
 // would take the helper down midway through a Windows restart. Keep that out.
-const helperSource = readFileSync(new URL('../restart.mjs', import.meta.url), 'utf8')
+// Normalise the line endings: a Windows checkout turns \n into \r\n, and the
+// ordering assertions below match multi-line source text.
+const helperSource = readFileSync(new URL('../restart.mjs', import.meta.url), 'utf8').replace(
+  /\r\n/gu,
+  '\n',
+)
 assert.ok(
   !helperSource.includes("'taskkill', ['/PID', String(rootPid), '/T', '/F']"),
   'stopTree must not use taskkill /T on Windows',

@@ -1,0 +1,3 @@
+# Keep every text file LF in every checkout: the suites assert on source
+# text, and a Windows checkout would otherwise rewrite \n as \r\n.
+* text=auto eol=lf
