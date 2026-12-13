@@ -269,7 +269,7 @@ plugin.requestRejection(
 assert.deepEqual(seen, {
   headers: { host: '127.0.0.1:53556', origin },
   method: 'POST',
-  url: '/api/dsh-restart/restart',
+  url: 'http://127.0.0.1:53556/api/dsh-restart/restart',
   socket: { destroyed: false },
 })
 console.log('ok: the gate understands the DSH 0.3 connection.admit shape')
@@ -307,6 +307,40 @@ assert.equal(res.statusCode, 401)
 assert.equal(res.json().error.code, 'bridge/unauthorized')
 admission = { peer: { id: 'p1' } }
 console.log('ok: bridge routes are fronted by connection.admit')
+
+// DSH 0.3 authorizes WebServer routes itself (routes default to `auth:
+// 'required'`) and hands the admitted Peer to the handler. That admission is the
+// gate, so an admitted Peer must not be re-decided by a rebuilt request.
+const peerRoutes = []
+plugin.apply({
+  webServer: {
+    getOrigin: () => origin,
+    register: (route) => {
+      peerRoutes.push(route)
+      return () => {}
+    },
+  },
+  connection: { admit: () => { throw new Error('the connection gate must not be consulted again') } },
+  logger: () => ({ info: () => {}, warn: () => {}, error: () => {} }),
+  effect: (fn) => fn(),
+})
+const peerStatus = peerRoutes.find((route) => route.path === '/api/dsh-restart/status').handler
+async function callWithPeer(requestOptions) {
+  const admitted = makeRes()
+  const pending = peerStatus(makeReq(requestOptions), admitted, { id: 'p1' })
+  if (pending !== undefined) await pending
+  for (let round = 0; round < 20 && admitted.statusCode === 0; round += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  return admitted
+}
+res = await callWithPeer({ method: 'GET', headers: { origin } })
+assert.equal(res.statusCode, 200, 'a Peer admitted by the webserver reaches the bridge')
+// The plugin's own fence still applies to an admitted Peer.
+res = await callWithPeer({ method: 'GET', address: '192.168.1.20' })
+assert.equal(res.statusCode, 403)
+assert.equal(res.json().error.code, 'bridge/forbidden')
+console.log('ok: an admitted Peer is the gate; the loopback fence still applies')
 
 // ---- restart route --------------------------------------------------------
 

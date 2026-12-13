@@ -370,10 +370,17 @@ export function isTrustedRequest(req, webServer) {
  */
 function trustRequest(req) {
   const socket = req?.socket
+  const host = req?.headers?.host
+  let url
+  try {
+    url = typeof host === 'string' && host !== '' ? new URL(req?.url ?? '/', `http://${host}`).href : req?.url
+  } catch {
+    url = req?.url
+  }
   return {
     headers: req?.headers ?? {},
     method: req?.method,
-    url: req?.url,
+    url,
     socket: socket === undefined || socket === null ? undefined : { destroyed: socket.destroyed === true },
   }
 }
@@ -621,8 +628,15 @@ export function apply(ctx, config) {
     }
   }
 
-  const guard = (handler, { mutating }) => async (req, res) => {
-    const rejection = requestRejection(connection, req)
+  const guard = (handler, { mutating }) => async (req, res, peer) => {
+    // DSH 0.3 authorizes every WebServer route itself — routes default to
+    // `auth: 'required'` — and hands the admitted Peer to the handler. That
+    // admission already ran the host's Host/Origin fence and the browser
+    // credential verifier, so re-deciding it here from a rebuilt request only
+    // adds a second, weaker copy of the same gate that can disagree with the
+    // real one. Hosts that do not authorize routes (0.2) pass no Peer and get
+    // the explicit connection gate instead.
+    const rejection = peer === undefined ? requestRejection(connection, req) : undefined
     if (rejection !== undefined) {
       fail(res, rejection, 'bridge/unauthorized', 'This request did not come from the DSH window that owns this instance.')
       return

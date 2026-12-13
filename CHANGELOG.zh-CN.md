@@ -4,6 +4,15 @@
 
 [dsh-restart-button](https://github.com/justin0406/dsh-restart-button) 的全部版本变更。
 
+### 2.4.3
+
+- **以宿主 WebServer 的放行结果为准**：0.3 会自己鉴权每条 WebServer 路由（路由默认
+  `auth: 'required'`）并把已放行的 Peer 传给 handler，而 bridge 仍拿 Node `IncomingMessage`
+  重建请求再跑一次 `ctx.connection.admit()`，于是宿主已经放行的请求被第二道门拒掉，弹窗继续提示
+  「这个页面没有被 DSH 授权」。现在已放行的 Peer 直接作为准入依据；只有在宿主不传 Peer（0.2）时
+  才走显式的连接层校验。插件自身的回环 / Host / Origin 栅栏照旧叠加。
+- 传给 `admit` 的 `url` 改为绝对 URL（请求目标按 `Host` 头解析），不再传裸路径。
+
 ### 2.4.2
 
 - **DSH 0.3 兼容**：0.3 删掉了 `ctx.connection.requestRejection(req)`，换成

@@ -4,6 +4,18 @@
 
 All notable changes to [dsh-restart-button](https://github.com/justin0406/dsh-restart-button).
 
+### 2.4.3
+
+- **The webserver's own admission is the gate**: 0.3 authorizes every WebServer route itself (routes
+  default to `auth: 'required'`) and hands the admitted Peer to the handler, but the bridge still
+  re-ran `ctx.connection.admit()` on a request it rebuilt from the Node `IncomingMessage`, so a
+  request the host had already admitted was refused a second time with `bridge/unauthorized` — the
+  dialog kept saying "This page is not authorised by DSH". An admitted Peer is now taken as the
+  gate; the explicit connection check runs only on hosts that pass no Peer (0.2). The plugin's own
+  loopback/Host/Origin fence still applies on top.
+- `admit` now also receives an absolute `url` (request target resolved against the `Host` header)
+  instead of the bare path.
+
 ### 2.4.2
 
 - **DSH 0.3 compatibility**: 0.3 removed `ctx.connection.requestRejection(req)` and replaced it with
