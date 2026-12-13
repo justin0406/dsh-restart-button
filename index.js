@@ -358,16 +358,44 @@ export function isTrustedRequest(req, webServer) {
  * The host's own gate for plugin routes: its Host/Origin fence plus the browser
  * credential it minted for the window that is driving this instance.
  * `isTrustedRequest` only proves the caller is local, and any page in the user's
- * browser is local too, so the connection check has to run first. Fails closed
- * when the service is missing or throws.
+ * browser is local too, so the connection check has to run first.
+ *
+ * DSH 0.3 removed `ctx.connection.requestRejection(req)` — a status number, or
+ * `undefined` to admit — and replaced it with `ctx.connection.admit(request)`,
+ * which answers `{ peer }` to admit or `{ rejection: 401 | 403 | 503 }` to refuse.
+ * A host that only offers the old method (DSH 0.2.x) keeps working; a host that
+ * offers both is driven through `admit`. Everything else — no service, neither
+ * method, an answer that is not one of those shapes, or a throw — fails closed,
+ * because a missing gate must never read as an admitted request.
  */
+function trustRequest(req) {
+  const socket = req?.socket
+  return {
+    headers: req?.headers ?? {},
+    method: req?.method,
+    url: req?.url,
+    socket: socket === undefined || socket === null ? undefined : { destroyed: socket.destroyed === true },
+  }
+}
+
 export function requestRejection(connection, req) {
-  if (typeof connection?.requestRejection !== 'function') return 403
+  if (connection === null || typeof connection !== 'object') return 403
   try {
-    return connection.requestRejection(req)
+    if (typeof connection.admit === 'function') {
+      const admission = connection.admit(trustRequest(req))
+      if (admission === null || typeof admission !== 'object') return 403
+      if ('peer' in admission) return undefined
+      const rejection = admission.rejection
+      return typeof rejection === 'number' ? rejection : 403
+    }
+    if (typeof connection.requestRejection === 'function') {
+      const rejection = connection.requestRejection(req)
+      return rejection === undefined || typeof rejection === 'number' ? rejection : 403
+    }
   } catch {
     return 403
   }
+  return 403
 }
 
 /* ------------------------------------------------------------------ helper */

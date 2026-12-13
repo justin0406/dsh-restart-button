@@ -239,9 +239,74 @@ console.log('ok: the DSH connection gate fronts both routes')
 
 // A missing or throwing connection service fails closed instead of opening up.
 assert.equal(plugin.requestRejection(undefined, { headers: {} }), 403)
+assert.equal(plugin.requestRejection(null, { headers: {} }), 403)
+assert.equal(plugin.requestRejection({}, { headers: {} }), 403)
 assert.equal(plugin.requestRejection({ requestRejection: () => { throw new Error('boom') } }, { headers: {} }), 403)
 assert.equal(plugin.requestRejection({ requestRejection: () => undefined }, { headers: {} }), undefined)
+assert.equal(plugin.requestRejection({ requestRejection: () => 'nope' }, { headers: {} }), 403)
 console.log('ok: the gate fails closed when the connection service is unusable')
+
+// DSH 0.3 replaced `connection.requestRejection(req)` with
+// `connection.admit(request)` answering `{ peer }` or `{ rejection }`.
+assert.equal(plugin.requestRejection({ admit: () => ({ peer: { id: 'p1' } }) }, { headers: {} }), undefined)
+assert.equal(plugin.requestRejection({ admit: () => ({ rejection: 401 }) }, { headers: {} }), 401)
+assert.equal(plugin.requestRejection({ admit: () => ({ rejection: 503 }) }, { headers: {} }), 503)
+assert.equal(plugin.requestRejection({ admit: () => { throw new Error('boom') } }, { headers: {} }), 403)
+assert.equal(plugin.requestRejection({ admit: () => undefined }, { headers: {} }), 403)
+assert.equal(plugin.requestRejection({ admit: () => null }, { headers: {} }), 403)
+assert.equal(plugin.requestRejection({ admit: () => ({ rejection: 'nope' }) }, { headers: {} }), 403)
+// A host exposing both is driven through the current API.
+assert.equal(
+  plugin.requestRejection({ admit: () => ({ peer: {} }), requestRejection: () => 401 }, { headers: {} }),
+  undefined,
+)
+// `admit` receives the ConnectionTrustRequest shape: headers, method, url, socket.
+let seen
+plugin.requestRejection(
+  { admit: (request) => { seen = request; return { peer: {} } } },
+  { method: 'POST', url: '/api/dsh-restart/restart', headers: { host: '127.0.0.1:53556', origin }, socket: { destroyed: false } },
+)
+assert.deepEqual(seen, {
+  headers: { host: '127.0.0.1:53556', origin },
+  method: 'POST',
+  url: '/api/dsh-restart/restart',
+  socket: { destroyed: false },
+})
+console.log('ok: the gate understands the DSH 0.3 connection.admit shape')
+
+// The routes themselves must be fronted by an admit-shaped service too.
+let admission = { peer: { id: 'p1' } }
+const admitRoutes = []
+plugin.apply({
+  webServer: {
+    getOrigin: () => origin,
+    register: (route) => {
+      admitRoutes.push(route)
+      return () => {}
+    },
+  },
+  connection: { admit: () => admission },
+  logger: () => ({ info: () => {}, warn: () => {}, error: () => {} }),
+  effect: (fn) => fn(),
+})
+const admitStatus = admitRoutes.find((route) => route.path === '/api/dsh-restart/status').handler
+async function callAdmit() {
+  const admitted = makeRes()
+  const pending = admitStatus(makeReq({ method: 'GET', headers: { origin } }), admitted)
+  if (pending !== undefined) await pending
+  for (let round = 0; round < 20 && admitted.statusCode === 0; round += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  return admitted
+}
+res = await callAdmit()
+assert.equal(res.statusCode, 200, 'an admitted peer reaches the bridge')
+admission = { rejection: 401 }
+res = await callAdmit()
+assert.equal(res.statusCode, 401)
+assert.equal(res.json().error.code, 'bridge/unauthorized')
+admission = { peer: { id: 'p1' } }
+console.log('ok: bridge routes are fronted by connection.admit')
 
 // ---- restart route --------------------------------------------------------
 

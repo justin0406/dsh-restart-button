@@ -4,6 +4,17 @@
 
 All notable changes to [dsh-restart-button](https://github.com/justin0406/dsh-restart-button).
 
+### 2.4.2
+
+- **DSH 0.3 compatibility**: 0.3 removed `ctx.connection.requestRejection(req)` and replaced it with
+  `ctx.connection.admit(request)`, which answers `{ peer }` or `{ rejection: 401 | 403 | 503 }`. The
+  gate treated the missing method as a refusal, so on 0.3 every bridge request came back `403`
+  `bridge/unauthorized` and the dialog said "This page is not authorised by DSH. Reload the page or
+  reopen the app and try again." — a restart was impossible and reloading changed nothing. The gate
+  now drives `admit` (and passes the `ConnectionTrustRequest` shape: headers, method, url, socket),
+  keeps the 0.2 `requestRejection` path for older hosts, and still fails closed when the service is
+  missing, answers something else, or throws.
+
 ### 2.4.1
 
 - **Locale subscribe crash**: since 2.4.0 `useSyncExternalStore` received the raw

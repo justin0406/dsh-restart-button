@@ -4,6 +4,16 @@
 
 [dsh-restart-button](https://github.com/justin0406/dsh-restart-button) 的全部版本变更。
 
+### 2.4.2
+
+- **DSH 0.3 兼容**：0.3 删掉了 `ctx.connection.requestRejection(req)`，换成
+  `ctx.connection.admit(request)`，返回 `{ peer }`（放行）或 `{ rejection: 401 | 403 | 503 }`（拒绝）。
+  守卫把「方法不存在」当成拒绝，于是 0.3 上两条 bridge 路由一律返回 `403 bridge/unauthorized`，
+  弹窗提示「这个页面没有被 DSH 授权，请刷新页面或重新打开应用后再试。」——重启按钮彻底不可用，
+  刷新页面也无济于事。现在守卫走 `admit`（并按 `ConnectionTrustRequest` 传 headers / method /
+  url / socket），0.2 的 `requestRejection` 路径保留给旧宿主；服务缺失、返回值不是这两种形状、
+  或抛错时仍然 fail closed。
+
 ### 2.4.1
 
 - **Locale 订阅崩溃**：2.4.0 起 `useSyncExternalStore` 直接传 `ctx.locale.subscribe` 引用，类方法丢掉
