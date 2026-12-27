@@ -143,6 +143,10 @@ Electron 主进程（shell）监工 host 子进程，把**任何**非自己发�
 `Origin` 也不发送 `Sec-Fetch-Site` 的浏览器（Safari 16.4 之前）里，跨站表单 POST 会被当成同源请求。
 局域网/手机浏览器访问会被 403 拒绝。
 
+仅在宿主未传已放行 Peer（如 DSH 0.2）时使用的回退信任请求，按 DSH 0.3 的
+`ConnectionTrustRequest` 形状构造（`headers`、`method`、`url`、`transport`、`signal`、`socket`）；
+针对 DSH 0.4 的契约复核仍待进行。
+
 ## 日志
 
 - macOS：`$TMPDIR/dsh-restart/restart-<时间戳>.log`

@@ -415,6 +415,14 @@ export function isTrustedRequest(req, webServer) {
  * offers both is driven through `admit`. Everything else — no service, neither
  * method, an answer that is not one of those shapes, or a throw — fails closed,
  * because a missing gate must never read as an admitted request.
+ *
+ * `trustRequest` rebuilds the request passed to `admit` in the host's
+ * `ConnectionTrustRequest` shape as observed on DSH 0.3 (headers, method, url,
+ * transport, signal, socket). `url` intentionally stays a string when the Host
+ * is malformed instead of throwing in `new URL`, and `signal` is a fresh
+ * non-aborted AbortSignal. Re-check this contract against DSH 0.4 once its
+ * source is available (only the 0.3 host was verified; installed DSH was
+ * 0.3.0-rc.5 when this was written).
  */
 function trustRequest(req) {
   const socket = req?.socket
@@ -429,6 +437,8 @@ function trustRequest(req) {
     headers: req?.headers ?? {},
     method: req?.method,
     url,
+    transport: 'http',
+    signal: new AbortController().signal,
     socket: socket === undefined || socket === null ? undefined : { destroyed: socket.destroyed === true },
   }
 }
