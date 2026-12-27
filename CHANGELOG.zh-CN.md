@@ -4,6 +4,23 @@
 
 [dsh-restart-button](https://github.com/justin0406/dsh-restart-button) 的全部版本变更。
 
+### 2.5.0
+
+- **重启前先知道会打断什么**：`/status` 新增活跃任务/后台作业统计（`busy`）与插件管理器的实时安装锁
+  （`installLock`）。有活跃工作时 `POST /restart` 返回 `409 restart/busy` 并带上数量，弹窗会要求用户
+  再明确确认一次，只有这次重试才携带 `force: true`。安装/卸载进行中的锁不可强制绕过，返回
+  `409 restart/installation-in-progress`。探测服务缺失或锁文件损坏一律放行（fail-open），不会把按钮锁死。
+- **重启后说得清结果**：宿主在派发助手前写下按 profile 隔离的回执，助手完成时补上 `succeeded` /
+  `failed` / `cancelled`、耗时以及 CLI 模式的新进程 pid；`/status` 以 `lastRestart` 暴露。失败或取消的
+  回执会让等待界面立即报错，不再空等两分钟；成功刷新回来后显示一条可关闭、自动消失的结果通知与耗时。
+- **页面接管更稳**：新增 `bootId`（pid + 进程启动时间）与 `hostPid` 一起判定新宿主，避免 pid 复用误判。
+  最终跳转改用 `location.replace()` 并附带一次性 `dsh-restart-reload` 查询参数，绕开 Electron 可能缓存的
+  旧文档（其插件 bundle 版本戳在新 Host 上已不存在）。
+- **回执只在本机、按 profile 隔离**：写入助手临时目录，原子替换、仅在随机重启 id 匹配时更新；内容只有
+  pid、状态、耗时、原因与日志路径，不包含 CSRF token 或环境变量。
+- 设计借鉴了其它 MIT 许可的 DSH 重启插件（`dsh-restart-now`、`dsh-restart-and-update`、
+  `@moon16u/dsh-restart`、`dsh-restart-worker`），见 README 致谢；未拷贝第三方代码，未新增运行时依赖。
+
 ### 2.4.4
 
 - **连接信任回退请求形状对齐**：按宿主契约对齐回退路径的 `ConnectionTrustRequest` 字段，并补契约测试（DR-11）。

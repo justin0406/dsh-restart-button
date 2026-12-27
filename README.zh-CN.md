@@ -32,8 +32,12 @@ macOS 与 Windows 的两种形态都支持。Linux 不做支持（无法实机�
 
 ## 行为
 
-1. 点侧边栏按钮 → 弹窗询问是否重启，并按当前运行形态说明影响（桌面版会整个退出）。
-2. 确认后 Host 立刻返回 202（必须先答复，否则进程被杀后前端拿不到响应），后台助手接棒。
+1. 点侧边栏按钮 → 弹窗询问是否重启，并按当前运行形态说明影响（桌面版会整个退出）。同时只读检查
+   活跃任务、后台作业与插件安装锁：有工作时先提示会被打断，第一次确认只发普通请求，Host 返回
+   `409 restart/busy` 后弹窗才出现「仍然重启」，第二次确认携带 `force: true` 才真正派发。
+   插件安装/卸载锁生效时直接拦截，强制也不能绕过。
+2. 确认后 Host 先写一份「已请求」回执，再立刻返回 202（必须先答复，否则进程被杀后前端拿不到响应），
+   后台助手接棒。
 3. 助手按形态执行：
    - **desktop（macOS）**：用标准 quit AppleEvent 请求应用退出 → 等主进程消失（最多 90 秒；若在退出
      确认框里取消，写 `leaving the app alone` 并放弃）→ 等 App 包内所有进程消失，并等 LaunchServices
@@ -44,8 +48,12 @@ macOS 与 Windows 的两种形态都支持。Linux 不做支持（无法实机�
      这样 shell 的监工不会看到一次「无人认领」的 host 退出，也就不会闪崩溃弹窗 → 用干净环境直接拉起
      可执行文件 → 要求新主进程持续存活。
    - **cli**：停掉当前 Host 的进程树 → 等退出 → 用原来的 argv 与工作目录重新 spawn → 确认新进程持续存活。
-4. web 模式下前端每 1.2 秒轮询 `/api/dsh-restart/status`，发现 `hostPid` 变了就 `location.reload()`；
-   25 秒后提示可能正停在退出确认框，120 秒仍未回来则提示手动刷新。
+4. web 模式下前端每 1.2 秒轮询 `/api/dsh-restart/status`：`hostPid` 或 `bootId`（pid + 进程启动时间）
+   任一变了就视为新宿主，用带一次性 `dsh-restart-reload` 参数的 `location.replace()` 重载以绕开
+   Electron 的旧文档缓存。25 秒后提示可能正停在退出确认框，120 秒仍未回来则提示手动刷新。
+5. 助手把回执更新为 `succeeded` / `failed` / `cancelled`，并记录总耗时（CLI 另有新进程 pid）。等待期间
+   若同一份回执已失败或取消，弹窗立即显示原因与日志路径，不再空等超时；成功刷新回来后右下角显示
+   一条可关闭、会自动消失的重启结果通知。
 
 完整的超时与重试参数见[环境开关](#环境开关)。
 
@@ -98,7 +106,29 @@ Electron 主进程（shell）监工 host 子进程，把**任何**非自己发�
     "delayMs": 900,             // 助手动作前的延迟（200–10000）
     "dryRun": false,
     "restarting": false,        // 已有助手在跑
-    "lastRequest": null,        // 上次重启的 {at, mode, helperPid, logPath}
+    "bootId": "4242-1766892000000", // 本宿主身份：pid + 进程启动时间（防 pid 复用误判）
+    "busy": {                   // 活跃工作；available:false 表示服务缺失/探测失败，按放行处理
+      "available": true,
+      "active": true,
+      "tasks": 1,               // 状态为 running 或 inbox 仍有待办的 Agent 数
+      "jobs": 2                 // running / stopping 的后台作业数（按 id 去重）
+    },
+    "installLock": { "locked": false }, // 插件管理器 <profile>/.plugin-manager/run.json 的存活 pid
+    "lastRestart": {            // 按 profile 隔离的最近一次回执；没有则为 null
+      "id": "…",                // 本轮随机 id
+      "state": "succeeded",     // requested | running | succeeded | failed | cancelled
+      "mode": "desktop",
+      "hostPid": 4242,          // 发起重启的旧宿主
+      "mainPid": 4000,
+      "logPath": "/var/folders/.../dsh-restart/restart-….log",
+      "requestedAt": "2026-12-28T…Z",
+      "startedAtMs": 1766892000900,
+      "finishedAtMs": 1766892010200,
+      "durationMs": 9300,       // 成功/失败/取消时的总耗时
+      "newPid": 5252,           // CLI 模式成功时的新宿主 pid
+      "reason": "relaunch-failed" // 仅 cancelled/failed，见下
+    },
+    "lastRequest": null,        // 上次重启的 {id, at, mode, helperPid, logPath}
     "logDirectory": "/var/folders/.../dsh-restart",
     "token": "…",               // POST /restart 必须回传
     "diagnostics": { "platform": "darwin", "entry": "…", "pid": 4242, "ppid": 4000 }
@@ -110,18 +140,19 @@ Electron 主进程（shell）监工 host 子进程，把**任何**非自己发�
 
 ### `POST /api/dsh-restart/restart`
 
-请求体可选，可覆盖两项：
+请求体可选，可覆盖：
 
 ```jsonc
-{ "token": "…", "dryRun": true, "delayMs": 1500 }
+{ "token": "…", "dryRun": true, "delayMs": 1500, "force": true }
 ```
 
-`token` 必填（见下文）。`dryRun` 只对本次调用生效；`delayMs` 会被钳制在 200–10000 ms。
+`token` 必填（见下文）。`dryRun` 只对本次调用生效；`delayMs` 会被钳制在 200–10000 ms；`force` 仅在
+用户确认过忙碌提示后用于越过 `restart/busy`，**不能**越过安装锁。
 
 | 状态码 | code | 含义 |
 |---|---|---|
-| 202 | — | `{accepted:true, mode, helperPid, logPath}`，重启已交给助手 |
-| 202 | — | `{alreadyRequested:true}`，已有重启在跑，本次没有新动作 |
+| 202 | — | `{accepted:true, mode, helperPid, logPath, restartId}`，重启已交给助手 |
+| 202 | — | `{alreadyRequested:true, restarting:true, restartId}`，已有重启在跑，本次没有新动作 |
 | 200 | — | 干跑：`{accepted:false, dryRun:true, plan:{…}}`，没有杀进程也没有拉起 |
 | 400 | `bridge/invalid-body` | 请求体不是 JSON 对象 |
 | 403 | `bridge/forbidden` | 对端、`Host`、`Sec-Fetch-Site` 或 `Origin` 不受信 |
@@ -129,10 +160,23 @@ Electron 主进程（shell）监工 host 子进程，把**任何**非自己发�
 | 405 | `bridge/method-not-allowed` | 重启端点用了 POST 以外的方法 |
 | 408 | `bridge/body-timeout` | 请求体未在 10 秒内完整送达 |
 | 409 | `restart/unsupported` | 本进程无法自行重启，`diagnostics` 给出原因 |
+| 409 | `restart/busy` | 有活跃任务或后台作业，顶层带 `busy:{available,active,tasks,jobs}` 与 `forceable:true`；用户确认后带 `force:true` 重试 |
+| 409 | `restart/installation-in-progress` | 插件管理器安装/卸载锁的 pid 仍存活，顶层带 `installLock:{locked:true,pid}`；`force` 不可绕过 |
 | 413 | `bridge/body-too-large` | 请求体超过 16 KiB |
 | 500 | `restart/spawn-failed` | 助手进程无法启动 |
 | 500 | `restart/helper-exited` | 助手在写出第一行日志前就退出了 |
 | 500 | `bridge/failed` | 路由处理器抛出异常（含请求流错误），具体原因见插件日志 |
+
+`lastRestart.reason` 可能的取值：`quit-not-confirmed`、`relaunch-failed`、`process-table-unreadable`、
+`helper-exited`、`spawn-failed`、`helper-error`、`unsupported-platform`。回执只写本机助手临时目录
+（文件名按 profile 哈希隔离），内容是 pid、状态、耗时、原因、日志路径与新 pid；**不含 token、请求头
+或环境变量**。写回执失败不会影响重启本身。
+
+活跃工作探测是尽力而为的只读检查：后台作业通过 `ctx.get('jobs').list(caller)` 逐个 live Agent 去重
+统计；Agent 状态读取运行时的 `status === 'running'` 或 `inbox.nextTurn/nextStep` 待办（DSH 0.4 公开
+类型并不保证这些字段存在）。服务缺失、返回形状不符或探测抛错都报 `available:false, active:false`，
+按没有信息放行，绝不能因为预检故障把重启按钮永久锁死。安装锁 pid 已死或 `run.json` 损坏同样放行，
+插件不会删改管理器自己的文件。
 
 ### 安全约束
 
@@ -213,10 +257,11 @@ npm test        # 四套测试，无需安装依赖
 - `test/restart.test.mjs`：纯函数（macOS/Windows 进程表解析、进程树倒序、环境清洗、App 进程匹配、日志），
   以及「读不到的进程表是未知、不是空」这一契约。
 - `test/host.test.mjs`：路由注册、回环/Origin/方法与请求体校验、status token、macOS/Windows 载体识别、
-  非支持平台拒绝、任务文件结构。
+  非支持平台拒绝、任务文件结构，以及活跃任务/安装锁预检、忙碌二次确认与回执写入。
 - `test/client.test.mjs`：用迷你 React 渲染真实组件（插槽、弹窗、确认、等待 hostPid 变化后刷新、干跑、
-  错误态、i18n）。
+  错误态、i18n），并覆盖 busy 强制确认、失败回执快速报错、bootId 判新、防缓存重载与回来后回执通知。
 - `test/helper.test.mjs`：真实运行 `restart.mjs` 替换一个假 CLI 进程树，验证只杀该杀的、拉起后确认存活。
+  成功用例同时断言回执补全了 `succeeded`、新 pid 与耗时。
 
 CI 在 macOS 与 Linux、Node 20/22 上跑全部四套（`.github/workflows/test.yml`）。`/var` 与
 `/private/var` 的用例仅限 macOS，其他平台跳过。Linux 上助手套件断言的是「拒绝执行」
@@ -263,6 +308,19 @@ macOS 的 `TMPDIR` 在 `argv` 里是 `/var/folders/...`，而 `import.meta.url` 
   默认固定端口时无此问题。
 - 桌面版重启必然中断当前会话/turn（进程整体退出）。
 - 窗口恢复（最小化 → 正常并置前）只在 Windows 实现。
+- 活跃任务计数依赖 DSH 运行时的 Agent 内部字段，字段不存在时只统计后台作业；预检不可用不会阻止重启。
+
+## 致谢
+
+2.5.0 的增量设计来自对 npm 上同类开源插件的源码阅读，所有参考包均为 MIT 许可：
+
+- [`dsh-restart-now`](https://github.com/Mr54233/dsh-restart-now)（1.5.6）：活跃任务 + 安装锁预检、持久化回执与阶段耗时、只读预检接口；
+- [`dsh-restart-and-update`](https://github.com/dolacmeo/dsh-restart-and-update)（1.3.0）：重载时附一次性 query 绕开 Electron 文档缓存；
+- [`@moon16u/dsh-restart`](https://github.com/moon16u/dsh-pouch)（0.4.6）：pid + 启动时间判定新实例、失败落盘后由新宿主读取；
+- [`dsh-restart-worker`](https://github.com/SquirrelJimmy/dsh-restart-worker)（0.6.2）：客户端在重载之间保留状态、错误详情可解释的思路。
+
+本项目只吸收契合「单按钮、macOS/Windows 桌面 + dsh web」定位的小型设计，**没有拷贝第三方代码，也没有
+新增运行时依赖**；未引入看门狗、独立恢复控制台、更新中心或自动续聊。
 
 ## License
 

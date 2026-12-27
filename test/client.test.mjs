@@ -169,6 +169,8 @@ async function mount(component, props) {
 
 // ---- module loader + ctx fakes ----
 let reloads = 0
+const reloadTargets = []
+const sessionStorageValues = new Map()
 globalThis.window = {
   __ModuleLoader__: {
     load: (definition) => {
@@ -176,8 +178,22 @@ globalThis.window = {
     },
   },
   location: {
+    href: 'http://127.0.0.1:53589/',
     reload: () => {
       reloads += 1
+    },
+    replace: (target) => {
+      reloads += 1
+      reloadTargets.push(target)
+    },
+  },
+  sessionStorage: {
+    getItem: (key) => sessionStorageValues.get(key) ?? null,
+    setItem: (key, value) => {
+      sessionStorageValues.set(key, String(value))
+    },
+    removeItem: (key) => {
+      sessionStorageValues.delete(key)
     },
   },
   addEventListener: () => {},
@@ -236,6 +252,7 @@ let statusValue = {
   mode: 'desktop',
   platform: 'darwin',
   hostPid: 4242,
+  bootId: '4242-1000',
   mainPid: 4000,
   appPath: '/Applications/DeepSeek Harness.app',
   appId: 'com.deepseek.dsh',
@@ -355,6 +372,12 @@ for (let round = 0; round < 30 && reloads === 0; round += 1) {
 }
 assert.ok(reloads > 0, 'page must reload once the new host answers')
 console.log('ok: confirm restarts and reloads when the host pid changes')
+assert.match(reloadTargets.at(-1), /[?&]dsh-restart-reload=\d+/u, 'reload must append a one-time cache-busting query')
+{
+  const marker = JSON.parse(sessionStorageValues.get('dsh-restart/pending-reload'))
+  assert.equal(marker.fromHostPid, 4242)
+  assert.equal(marker.fromBootId, '4242-1000')
+}
 
 // 3c. While the restart is in flight the footer button is locked: a second
 // click must not clobber the waiting state or start another poll loop.
@@ -469,6 +492,125 @@ assert.doesNotMatch(alreadyText, /正在等待新的进程/u)
 assert.equal(reloads, reloadsBeforeAlready, 'no reload happens when hostPid never changed')
 console.log('ok: alreadyRequested exits fast when the host is no longer restarting')
 
+// 5c. Busy work: the confirm step already warns; the first POST is refused with
+// `restart/busy`, the dialog switches to an explicit "restart anyway" action,
+// and only that second POST carries force:true.
+{
+  const resetView = await mount(Dialog, {})
+  const resetCancel = findAll(resetView.tree, (node) => node.props?.['data-dsh-restart-cancel'] === '')[0]
+  if (resetCancel) resetCancel.props.onClick()
+  await tick()
+  const busy = { available: true, active: true, tasks: 2, jobs: 1 }
+  statusValue = { ...statusValue, supported: true, mode: 'desktop', hostPid: 4242, bootId: '4242-1000', restarting: false, busy }
+  statusStatus = 200
+  restartStatus = 409
+  restartBody = { ok: false, error: { code: 'restart/busy', message: 'busy' }, busy, forceable: true }
+  let footer = await mount(FooterAction, { wide: true })
+  await findAll(footer.tree, (node) => node.type === 'button')[0].props.onClick()
+  await tick()
+  let view = await mount(Dialog, {})
+  assert.match(treeText(view.tree), /2 个进行中的任务/u)
+  assert.match(treeText(view.tree), /1 个后台作业/u)
+  let primary = findAll(view.tree, (node) => node.props?.['data-dsh-restart-confirm'] === '')[0]
+  assert.ok(primary)
+  await primary.props.onClick()
+  await tick()
+  view = await mount(Dialog, {})
+  assert.match(treeText(view.tree), /仍然重启/u)
+  primary = findAll(view.tree, (node) => node.props?.['data-dsh-restart-confirm'] === '')[0]
+  restartStatus = 202
+  restartBody = {
+    ok: true,
+    value: { accepted: true, mode: 'desktop', helperPid: 99, logPath: '/tmp/x.log', restartId: 'r-forced' },
+  }
+  await primary.props.onClick()
+  await tick()
+  const forcedPost = requests.filter((entry) => entry.url === '/api/dsh-restart/restart').at(-1)
+  assert.deepEqual(JSON.parse(forcedPost.options.body), {
+    token: 'test-token-0123456789',
+    force: true,
+  })
+  view = await mount(Dialog, {})
+  assert.match(treeText(view.tree), /正在等待新的进程/u)
+  const cancel = findAll(view.tree, (node) => node.props?.['data-dsh-restart-cancel'] === '')[0]
+  cancel.props.onClick()
+  console.log('ok: busy work warns first and needs an explicit forced confirmation')
+}
+
+// 5d. A failed helper receipt ends the wait as soon as the old host still
+// answers with it, instead of leaving the user on "waiting" for two minutes.
+{
+  const previousReloads = reloads
+  statusValue = { ...statusValue, supported: true, mode: 'desktop', hostPid: 4242, bootId: '4242-1000', restarting: false, busy: null }
+  restartStatus = 202
+  restartBody = {
+    ok: true,
+    value: { accepted: true, mode: 'desktop', helperPid: 99, logPath: '/tmp/x.log', restartId: 'r-fail' },
+  }
+  let footer = await mount(FooterAction, { wide: true })
+  await findAll(footer.tree, (node) => node.type === 'button')[0].props.onClick()
+  await tick()
+  let view = await mount(Dialog, {})
+  await findAll(view.tree, (node) => node.props?.['data-dsh-restart-confirm'] === '')[0].props.onClick()
+  await tick()
+  statusValue = {
+    ...statusValue,
+    restarting: false,
+    lastRestart: {
+      id: 'r-fail',
+      state: 'failed',
+      reason: 'relaunch-failed',
+      logPath: '/tmp/dsh-fail.log',
+      hostPid: 4242,
+    },
+  }
+  await new Promise((resolve) => setTimeout(resolve, 1400))
+  view = await mount(Dialog, {})
+  const text = treeText(view.tree)
+  assert.match(text, /未能拉起新的 DSH 实例/u)
+  assert.match(text, /dsh-fail\.log/u)
+  assert.equal(reloads, previousReloads, 'a failed receipt must not reload the page')
+  await findAll(view.tree, (node) => node.props?.['data-dsh-restart-cancel'] === '')[0].props.onClick()
+  console.log('ok: a failed restart receipt reports the reason and log immediately')
+}
+
+// 5e. bootId disambiguates a recycled pid: the same hostPid with a different
+// process start time is still a new host instance and must trigger reload.
+{
+  const previousReloads = reloads
+  statusValue = { ...statusValue, supported: true, mode: 'desktop', hostPid: 4242, bootId: '4242-1000', restarting: false, busy: null, lastRestart: null }
+  restartStatus = 202
+  restartBody = {
+    ok: true,
+    value: { accepted: true, mode: 'desktop', helperPid: 99, logPath: '/tmp/x.log', restartId: 'r-boot' },
+  }
+  let footer = await mount(FooterAction, { wide: true })
+  await findAll(footer.tree, (node) => node.type === 'button')[0].props.onClick()
+  await tick()
+  let view = await mount(Dialog, {})
+  await findAll(view.tree, (node) => node.props?.['data-dsh-restart-confirm'] === '')[0].props.onClick()
+  await tick()
+  statusValue = {
+    ...statusValue,
+    hostPid: 4242,
+    bootId: '4242-2000',
+    restarting: true,
+    lastRestart: { id: 'r-boot', state: 'succeeded', durationMs: 8000, hostPid: 4242, logPath: '/tmp/x.log' },
+  }
+  await new Promise((resolve) => setTimeout(resolve, 1400))
+  for (let round = 0; round < 20 && reloads === previousReloads; round += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  assert.ok(reloads > previousReloads, 'a different bootId with the same pid must reload')
+  const target = reloadTargets.at(-1)
+  assert.equal(new URL(target).searchParams.get('dsh-restart-reload') !== null, true)
+  const marker = JSON.parse(sessionStorageValues.get('dsh-restart/pending-reload'))
+  assert.equal(marker.fromBootId, '4242-1000')
+  view = await mount(Dialog, {})
+  await findAll(view.tree, (node) => node.props?.['data-dsh-restart-cancel'] === '')[0].props.onClick()
+  console.log('ok: a different bootId with a recycled pid triggers reload')
+}
+
 // 6. English locale.
 localeSnapshot.active = 'en'
 localeSnapshot.revision += 1
@@ -479,6 +621,68 @@ buttons = findAll(footerInstance.tree, (node) => node.type === 'button')
 assert.equal(buttons.length, 1)
 assert.match(buttons[0].props['aria-label'], /Restart DeepSeek Harness/u)
 console.log('ok: en locale renders "Restart DSH"')
+
+// 7. Post-reload receipt: a fresh client instance (simulating the new page after
+// location.replace) consumes the one-time marker, probes status once, confirms
+// the host actually changed and shows the last restart outcome as a dismissible
+// notice. The marker carries no token and is removed before the request.
+{
+  const markerAt = Date.now()
+  sessionStorageValues.set(
+    'dsh-restart/pending-reload',
+    JSON.stringify({ fromHostPid: 4242, fromBootId: '4242-1000', at: markerAt }),
+  )
+  statusValue = {
+    ...statusValue,
+    supported: true,
+    hostPid: 5252,
+    bootId: '5252-3000',
+    restarting: false,
+    busy: null,
+    lastRestart: {
+      id: 'r-boot',
+      state: 'succeeded',
+      hostPid: 4242,
+      durationMs: 8000,
+      logPath: '/tmp/x.log',
+    },
+  }
+  statusStatus = 200
+  const registrationsBefore = registrations.length
+  const statusCallsBefore = requests.filter((entry) => entry.url === '/api/dsh-restart/status').length
+  localeSnapshot.active = 'zh'
+  localeSnapshot.revision += 1
+  await import(new URL('../client.js?after-reload=1', import.meta.url).href)
+  assert.ok(loaded, 'the second client module instance must load')
+  const freshModule = loaded.factory((name) => {
+    if (!(name in modules)) throw new Error(`unexpected require(${name})`)
+    return modules[name]
+  })
+  freshModule.apply(ctx)
+  assert.equal(sessionStorageValues.has('dsh-restart/pending-reload'), false, 'the marker is consumed once')
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(
+    requests.filter((entry) => entry.url === '/api/dsh-restart/status').length,
+    statusCallsBefore + 1,
+    'returning from a restart probes status exactly once for the receipt',
+  )
+  const freshOverlay = registrations
+    .slice(registrationsBefore)
+    .find((entry) => entry.descriptor.name === 'shell.overlay')
+  assert.ok(freshOverlay, 'the fresh module registers its overlay')
+  let view = await mount(freshOverlay.component, {})
+  const text = treeText(view.tree)
+  assert.match(text, /DSH 已重启完成，用时 8 秒/u)
+  const notice = findAll(view.tree, (node) => node.props?.['data-dsh-restart-notice'] === 'ok')[0]
+  assert.ok(notice, 'the success receipt renders as an ok notice')
+  const close = findAll(view.tree, (node) => node.props?.['data-dsh-restart-notice-close'] === '')[0]
+  assert.ok(close)
+  close.props.onClick()
+  await tick()
+  view = await mount(freshOverlay.component, {})
+  assert.equal(findAll(view.tree, (node) => node.props?.['data-dsh-restart-notice'] !== undefined).length, 0)
+  console.log('ok: returning from a restart shows a dismissible success receipt notice')
+}
 
 assert.ok(requests.length > callsBefore)
 console.log('\nALL CLIENT TESTS PASSED')

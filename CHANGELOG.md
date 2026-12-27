@@ -4,6 +4,30 @@
 
 All notable changes to [dsh-restart-button](https://github.com/justin0406/dsh-restart-button).
 
+### 2.5.0
+
+- **Know before you restart**: `/status` now reports active agent turns and background jobs
+  (`busy`) plus a live plugin-manager install lock (`installLock`). When work is active, `POST /restart`
+  answers `409 restart/busy` with the counts; the dialog asks for an explicit second confirmation and
+  only that retry sends `force: true`. A live install/removal lock can never be forced and answers
+  `409 restart/installation-in-progress`. Probes are optional and fail open, so a missing service or
+  unreadable lock file never disables the button.
+- **Explain what happened afterwards**: the host writes a per-profile restart receipt before spawning
+  the helper; the helper completes it with `succeeded` / `failed` / `cancelled`, duration and (for CLI)
+  the replacement pid. `/status` exposes it as `lastRestart`. A failed or cancelled receipt ends the
+  waiting state immediately instead of hitting the two-minute timeout, and returning after a
+  successful restart shows a dismissible, auto-hiding outcome notice with the duration.
+- **Sturdier page handoff**: `bootId` (`pid` + process start time) is compared in addition to
+  `hostPid`, so a recycled pid with a different process start still counts as a new host. The final
+  navigation uses `location.replace()` with a one-time `dsh-restart-reload` query to bypass an
+  Electron-cached old document whose plugin bundle revisions no longer exist on the new host.
+- **Receipts are local and scoped**: one receipt file per profile under the helper temp directory,
+  written atomically and updated only when its random restart id matches. They contain pids, state,
+  duration, reason, and log path — never the CSRF token or environment.
+- Inspired by patterns found in other MIT-licensed DSH restart plugins (`dsh-restart-now`,
+  `dsh-restart-and-update`, `@moon16u/dsh-restart`, `dsh-restart-worker`); see the README
+  acknowledgements. No third-party code was vendored and no new runtime dependency was added.
+
 ### 2.4.4
 
 - **Connection trust fallback shape**: align the fallback `ConnectionTrustRequest` fields with the host contract and add contract tests (DR-11).

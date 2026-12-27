@@ -10,7 +10,7 @@
  *   - desktop : the DSH desktop app (Electron shell + bundled desktop host)
  *   - cli     : `dsh web ...` running under a plain Node / Electron-as-node
  */
-import { appendFileSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { platform as osPlatform, tmpdir } from 'node:os'
@@ -394,6 +394,82 @@ export function createLogger(logPath) {
     }
   }
   return write
+}
+
+/* ----------------------------------------------------------------- receipt */
+
+/** 最后一次重启的回执文件名；放在 helper 的临时目录里，跨进程递交给新宿主。 */
+export const RECEIPT_FILENAME = 'last-restart.json'
+
+/**
+ * 读取回执。文件缺失、损坏或不是普通对象都按「没有回执」处理——它只用于
+ * 展示与排障，绝不能影响重启主流程。
+ */
+export function readReceipt(path) {
+  if (typeof path !== 'string' || path === '') return null
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 原子写入回执；任何失败都静默返回 false。先写同目录临时文件再 rename，
+ * 避免新宿主恰好读到写了一半的 JSON；Windows 上 rename 不能覆盖现有文件时
+ * 退回直接覆盖（回执非关键数据，可接受这一极小窗口）。
+ */
+export function writeReceipt(path, data) {
+  if (typeof path !== 'string' || path === '') return false
+  const staging = `${path}.${process.pid}.${Date.now()}.tmp`
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(staging, JSON.stringify(data, null, 2), 'utf8')
+    try {
+      renameSync(staging, path)
+    } catch {
+      try {
+        writeFileSync(path, JSON.stringify(data, null, 2), 'utf8')
+      } finally {
+        try { unlinkSync(staging) } catch {}
+      }
+    }
+    return true
+  } catch {
+    try { unlinkSync(staging) } catch {}
+    return false
+  }
+}
+
+/** 宿主派发助手前写下的「已请求」回执，覆盖上一次的结果。 */
+export function beginReceipt(path, info) {
+  const atMs = Number.isFinite(info?.requestedAtMs) ? info.requestedAtMs : Date.now()
+  const data = {
+    version: 1,
+    id: typeof info?.id === 'string' ? info.id : '',
+    state: 'requested',
+    mode: info?.mode ?? null,
+    hostPid: Number.isInteger(info?.hostPid) ? info.hostPid : null,
+    mainPid: Number.isInteger(info?.mainPid) ? info.mainPid : null,
+    logPath: typeof info?.logPath === 'string' ? info.logPath : null,
+    requestedAt: new Date(atMs).toISOString(),
+    requestedAtMs: atMs,
+  }
+  writeReceipt(path, data)
+  return data
+}
+
+/**
+ * 助手按 id 合并更新回执。若回执已被另一轮重启覆盖（id 不同）或文件不可读，
+ * 直接放弃更新，绝不让上一轮的反常助手污染新回执。
+ */
+export function updateReceipt(path, id, patch) {
+  if (typeof id !== 'string' || id === '') return null
+  const current = readReceipt(path)
+  if (current === null || current.id !== id) return null
+  const next = { ...current, ...patch, id: current.id }
+  return writeReceipt(path, next) ? next : null
 }
 
 async function waitFor(predicate, timeoutMs, intervalMs = POLL_MS, rt = createRuntime()) {
@@ -812,6 +888,7 @@ export async function attemptLaunch({
 
 export async function restartDesktop(target, log, options = {}) {
   const rt = createRuntime(options)
+  const report = typeof options.onOutcome === 'function' ? options.onOutcome : () => {}
   // Both predicates count processes; `null` means the table was unreadable.
   // The three comparisons are deliberately different:
   //   - "does an instance already exist"  -> `!== 0`, so an unknown table makes
@@ -846,6 +923,7 @@ export async function restartDesktop(target, log, options = {}) {
       `main process is still alive ${Math.round(rt.quitWaitMs / 1000)}s after the quit request ` +
         '(quit confirmation cancelled?); leaving the app alone',
     )
+    report({ state: 'cancelled', reason: 'quit-not-confirmed' })
     return 0
   }
   log('main process exited')
@@ -908,8 +986,14 @@ export async function restartDesktop(target, log, options = {}) {
     retryDelayMs: 3_000,
   })
   const attempts = main.attempts
-  if (main.outcome === 'launched' || main.outcome === 'already-running') return 0
-  if (main.outcome === 'unreadable') return 1
+  if (main.outcome === 'launched' || main.outcome === 'already-running') {
+    report({ state: 'succeeded', outcome: main.outcome })
+    return 0
+  }
+  if (main.outcome === 'unreadable') {
+    report({ state: 'failed', reason: 'process-table-unreadable' })
+    return 1
+  }
 
   if (rt.platform === 'darwin' && target.appId !== undefined && target.appId !== null) {
     log('falling back to the bundle identifier')
@@ -924,13 +1008,20 @@ export async function restartDesktop(target, log, options = {}) {
       diedLog: (attempt) => `no stable instance after bundle-id attempt ${attempt}`,
       successLog: (attempt) => `relaunched ${target.appId} (bundle-id attempt ${attempt})`,
     })
-    if (fallback.outcome === 'launched' || fallback.outcome === 'already-running') return 0
-    if (fallback.outcome === 'unreadable') return 1
+    if (fallback.outcome === 'launched' || fallback.outcome === 'already-running') {
+      report({ state: 'succeeded', outcome: fallback.outcome })
+      return 0
+    }
+    if (fallback.outcome === 'unreadable') {
+      report({ state: 'failed', reason: 'process-table-unreadable' })
+      return 1
+    }
   }
 
   log(
     `relaunch FAILED after ${attempts} attempt(s); open ${target.appPath ?? 'DSH'} manually`,
   )
+  report({ state: 'failed', reason: 'relaunch-failed' })
   return 1
 }
 
@@ -965,6 +1056,7 @@ export function cliSpawnArgs(target) {
 
 export async function restartCli(target, log, options = {}) {
   const rt = createRuntime(options)
+  const report = typeof options.onOutcome === 'function' ? options.onOutcome : () => {}
   const hostPid = target.hostPid
   if (Number.isInteger(hostPid) && hostPid > 0) {
     // DR-3: a recorded hostPid may have exited and been recycled before the
@@ -1004,11 +1096,15 @@ export async function restartCli(target, log, options = {}) {
     const pid = child.pid
     child.unref()
     log(`relaunched DSH as pid ${pid}`)
-    if (await confirmAlive(async () => rt.isAlive(pid), rt.confirmMs, 250, rt)) return 0
+    if (await confirmAlive(async () => rt.isAlive(pid), rt.confirmMs, 250, rt)) {
+      report({ state: 'succeeded', newPid: pid })
+      return 0
+    }
     log(`new instance exited within ${Math.round(rt.confirmMs / 1000)}s (attempt ${attempt})`)
     await rt.sleep(600)
   }
   log('relaunch FAILED; start DSH again manually')
+  report({ state: 'failed', reason: 'relaunch-failed' })
   return 1
 }
 
@@ -1122,6 +1218,26 @@ export async function runHelper(targetPath) {
     try { rmSync(targetPath, { force: true }) } catch {}
     return 1
   }
+  let outcome
+  const startedAtMs = Date.now()
+  const update = (patch) => {
+    if (typeof target.receiptPath !== 'string' || typeof target.restartId !== 'string') return
+    updateReceipt(target.receiptPath, target.restartId, patch)
+  }
+  const finish = (code, fallback) => {
+    const final = outcome ?? fallback
+    if (final !== null && final !== undefined) {
+      const finishedAtMs = Date.now()
+      update({
+        state: final.state,
+        finishedAtMs,
+        durationMs: Math.max(0, finishedAtMs - startedAtMs),
+        ...(typeof final.reason === 'string' ? { reason: final.reason } : {}),
+        ...(Number.isInteger(final.newPid) ? { newPid: final.newPid } : {}),
+      })
+    }
+    return code
+  }
   try {
     log(
       `helper start pid=${process.pid} mode=${target.mode} platform=${PLATFORM} ` +
@@ -1133,13 +1249,20 @@ export async function runHelper(targetPath) {
     }
     if (!SUPPORTED_PLATFORMS.has(PLATFORM)) {
       log(`unsupported platform ${PLATFORM}: refusing to restart; supported: ${[...SUPPORTED_PLATFORMS].join(', ')}`)
-      return 1
+      return finish(1, { state: 'failed', reason: 'unsupported-platform' })
     }
+    update({ state: 'running', helperPid: process.pid, startedAtMs })
     await sleep(Number.isFinite(target.delayMs) ? target.delayMs : DEFAULT_DELAY_MS)
-    if (target.mode === 'cli') return await restartCli(target, log)
-    return await restartDesktop(target, log)
+    const options = { onOutcome: (value) => { outcome = value } }
+    const code =
+      target.mode === 'cli'
+        ? await restartCli(target, log, options)
+        : await restartDesktop(target, log, options)
+    return finish(code, { state: code === 0 ? 'succeeded' : 'failed', ...(code === 0 ? {} : { reason: 'relaunch-failed' }) })
   } catch (error) {
     log(`helper failed: ${error?.stack ?? error}`)
+    outcome = undefined
+    finish(1, { state: 'failed', reason: 'helper-error' })
     return 1
   } finally {
     try {

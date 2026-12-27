@@ -3,7 +3,7 @@
 // the 409 path keep the helper out of the picture); the restart state machine
 // itself is covered by restart.test.mjs and helper.test.mjs.
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert'
@@ -692,6 +692,7 @@ function makeCustomReq({ method = 'POST', headers = {}, address = '127.0.0.1' } 
   let disposeBridge
   let spawnCalls = 0
   const spawnedTargets = []
+  const scratch = mkdtempSync(join(tmpdir(), 'dsh-restart-host-concurrent-'))
   plugin.apply(
     {
       webServer: {
@@ -711,6 +712,8 @@ function makeCustomReq({ method = 'POST', headers = {}, address = '127.0.0.1' } 
     undefined,
     {
       detectTarget: () => target,
+      helperDirectory: scratch,
+      profileDir: scratch,
       spawnHelper: async (scriptPath, targetPath) => {
         spawnCalls += 1
         spawnedTargets.push(targetPath)
@@ -745,7 +748,277 @@ function makeCustomReq({ method = 'POST', headers = {}, address = '127.0.0.1' } 
     } catch {}
   }
   if (typeof disposeBridge === 'function') disposeBridge()
+  rmSync(scratch, { recursive: true, force: true })
   console.log('ok: concurrent POST /restart yields one accepted and one alreadyRequested')
+}
+
+/* ------------------------------------------------------------- preflight */
+
+{
+  const agents = [
+    { id: 'a1', status: 'running', inbox: {} },
+    { id: 'a2', status: 'idle', inbox: { nextTurn: [1], nextStep: [] } },
+    { id: 'a3', status: 'idle', inbox: { nextTurn: [], nextStep: [] } },
+  ]
+  const jobsByCaller = new Map([
+    [undefined, [{ id: 'j0', status: 'completed' }, { id: 'j1', status: 'running' }]],
+    ['a1', [{ id: 'j1', status: 'running' }, { id: 'j2', status: 'stopping' }]],
+    ['a2', [{ id: 'j3', status: 'completed' }]],
+    ['a3', [{ id: 'j4', status: 'running' }]],
+  ])
+  const get = (key) =>
+    key === 'agents' ? { list: () => agents } : key === 'jobs' ? { list: (caller) => jobsByCaller.get(caller) ?? [] } : undefined
+  assert.deepEqual(plugin.inspectActiveWork({ get }), { available: true, active: true, tasks: 2, jobs: 3 })
+  // Services absent or a probe throwing must never lock the restart button.
+  assert.deepEqual(plugin.inspectActiveWork({ get: () => undefined }), {
+    available: false,
+    active: false,
+    tasks: 0,
+    jobs: 0,
+  })
+  assert.deepEqual(
+    plugin.inspectActiveWork({
+      get: () => {
+        throw new Error('service unavailable')
+      },
+    }),
+    { available: false, active: false, tasks: 0, jobs: 0 },
+  )
+  console.log('ok: active work counts running agents and background jobs, deduplicated and fail-open')
+}
+
+{
+  assert.equal(
+    plugin.resolveProfileDir({ get: () => ({ dir: '/ctx/profile' }) }, { env: {}, argv: ['node', 'x'] }),
+    '/ctx/profile',
+  )
+  assert.equal(
+    plugin.resolveProfileDir({}, { env: { DSH_PROFILE_DIR: '/env/profile' }, argv: ['node', 'x'] }),
+    '/env/profile',
+  )
+  assert.equal(
+    plugin.resolveProfileDir(
+      {},
+      {
+        env: {},
+        argv: ['node', '/Applications/DSH.app/Contents/Resources/app.asar/dsh', '/Users/a/.dsh/profiles/desktop', '/runtime'],
+      },
+    ),
+    '/Users/a/.dsh/profiles/desktop',
+  )
+  assert.equal(
+    plugin.resolveProfileDir({}, { env: { HOME: '/home/a' }, argv: ['node', 'x'] }),
+    join('/home/a', '.dsh', 'profiles', 'desktop'),
+  )
+  assert.equal(
+    plugin.resolveProfileDir({}, { env: { HOME: '/home/a' }, argv: ['node', '/bin/dsh', 'web'] }),
+    join('/home/a', '.dsh', 'profiles', 'web'),
+  )
+  assert.equal(
+    plugin.resolveProfileDir({}, { env: { HOME: '/home/a' }, argv: ['node', '/bin/dsh', '--profile=work', 'web'] }),
+    join('/home/a', '.dsh', 'profiles', 'work'),
+  )
+  assert.notEqual(
+    plugin.receiptPathFor('/tmp/dsh-restart', '/profiles/desktop'),
+    plugin.receiptPathFor('/tmp/dsh-restart', '/profiles/web'),
+    'receipts from different profiles must not overwrite each other',
+  )
+  console.log('ok: profile directory resolves from context, env, argv and home fallback')
+}
+
+{
+  const profile = mkdtempSync(join(tmpdir(), 'dsh-restart-lock-test-'))
+  try {
+    const manager = join(profile, '.plugin-manager')
+    const runPath = join(manager, 'run.json')
+    assert.deepEqual(plugin.inspectInstallLock(profile), { locked: false }, 'no run.json means no lock')
+    mkdirSync(manager, { recursive: true })
+    writeFileSync(runPath, JSON.stringify({ pid: 424242 }))
+    assert.deepEqual(
+      plugin.inspectInstallLock(profile, { isAlive: (pid) => pid === 424242 }),
+      { locked: true, pid: 424242 },
+    )
+    assert.deepEqual(plugin.inspectInstallLock(profile, { isAlive: () => false }), { locked: false })
+    writeFileSync(runPath, 'not json')
+    assert.deepEqual(plugin.inspectInstallLock(profile), { locked: false, unreadable: true })
+    writeFileSync(runPath, JSON.stringify({ pid: 'nope' }))
+    assert.deepEqual(plugin.inspectInstallLock(profile), { locked: false, unreadable: true })
+    console.log('ok: plugin-manager run.json lock blocks only while its pid is alive')
+  } finally {
+    rmSync(profile, { recursive: true, force: true })
+  }
+}
+
+{
+  const scratch = mkdtempSync(join(tmpdir(), 'dsh-restart-host-preflight-'))
+  const helperDir = join(scratch, 'helper')
+  const profileDir = join(scratch, 'profile')
+  mkdirSync(profileDir, { recursive: true })
+  const preflightRoutes = []
+  const target = {
+    mode: 'desktop',
+    platform: 'darwin',
+    appPath: '/Applications/DeepSeekRuntime.app',
+    appId: 'com.deepseek.dsh',
+    mainBinary: '/Applications/DeepSeekRuntime.app/Contents/MacOS/DeepSeekRuntime',
+    mainPid: 4000,
+    hostPid: 4242,
+    launchEnvironment: 'minimal (LaunchServices, clean env)',
+    diagnostics: { platform: 'darwin', reason: null },
+  }
+  const active = { available: true, active: true, tasks: 2, jobs: 1 }
+  let spawnCalls = 0
+  let capturedTarget
+  let disposeBridge
+  try {
+    plugin.apply(
+      {
+        webServer: {
+          getOrigin: () => origin,
+          register: (route) => {
+            preflightRoutes.push(route)
+            return () => {}
+          },
+        },
+        connection: { requestRejection: () => undefined },
+        logger: () => ({ info: () => {}, warn: () => {}, error: () => {} }),
+        effect: (fn) => {
+          disposeBridge = fn()
+          return disposeBridge
+        },
+      },
+      undefined,
+      {
+        detectTarget: () => target,
+        helperDirectory: helperDir,
+        profileDir,
+        inspectActiveWork: () => active,
+        spawnHelper: async (scriptPath, targetPath) => {
+          spawnCalls += 1
+          capturedTarget = targetPath
+          return { pid: 999999, started: true }
+        },
+      },
+    )
+    const statusHandler = preflightRoutes.find((route) => route.path === '/api/dsh-restart/status').handler
+    const restartHandler = preflightRoutes.find((route) => route.path === '/api/dsh-restart/restart').handler
+    const statusRes = await callPeer(statusHandler, { method: 'GET', headers: { origin } }, { id: 'p1' })
+    assert.equal(statusRes.statusCode, 200)
+    const initial = statusRes.json().value
+    assert.match(initial.bootId, new RegExp(`^${process.pid}-\\d+$`, 'u'))
+    assert.deepEqual(initial.busy, active)
+    assert.deepEqual(initial.installLock, { locked: false })
+    assert.equal(initial.lastRestart, null)
+
+    const token = initial.token
+    const blocked = await callPeer(
+      restartHandler,
+      { method: 'POST', headers: { origin }, body: JSON.stringify({ token }) },
+      { id: 'p1' },
+    )
+    assert.equal(blocked.statusCode, 409)
+    assert.equal(blocked.json().error.code, 'restart/busy')
+    assert.deepEqual(blocked.json().busy, active)
+    assert.equal(blocked.json().forceable, true)
+    assert.equal(spawnCalls, 0, 'busy work blocks the restart until the user explicitly forces it')
+
+    const forced = await callPeer(
+      restartHandler,
+      { method: 'POST', headers: { origin }, body: JSON.stringify({ token, force: true }) },
+      { id: 'p1' },
+    )
+    assert.equal(forced.statusCode, 202)
+    const accepted = forced.json().value
+    assert.equal(accepted.accepted, true)
+    assert.equal(typeof accepted.restartId, 'string')
+    assert.equal(spawnCalls, 1)
+    const targetFile = JSON.parse(readFileSync(capturedTarget, 'utf8'))
+    assert.equal(targetFile.restartId, accepted.restartId)
+    assert.equal(targetFile.receiptPath, plugin.receiptPathFor(helperDir, profileDir))
+    assert.match(targetFile.receiptPath, /last-restart-[0-9a-f]{12}\.json$/u)
+    const receipt = JSON.parse(readFileSync(targetFile.receiptPath, 'utf8'))
+    assert.equal(receipt.id, accepted.restartId)
+    assert.equal(receipt.state, 'requested')
+    assert.equal(receipt.hostPid, 4242)
+    assert.equal(typeof receipt.requestedAtMs, 'number')
+    const nextStatus = await callPeer(statusHandler, { method: 'GET', headers: { origin } }, { id: 'p1' })
+    assert.equal(nextStatus.json().value.lastRestart.id, accepted.restartId)
+    console.log('ok: busy work needs explicit force; accepted restart writes a requested receipt')
+  } finally {
+    if (typeof disposeBridge === 'function') disposeBridge()
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+{
+  const scratch = mkdtempSync(join(tmpdir(), 'dsh-restart-host-lock-'))
+  const helperDir = join(scratch, 'helper')
+  const profileDir = join(scratch, 'profile')
+  mkdirSync(join(profileDir, '.plugin-manager'), { recursive: true })
+  writeFileSync(join(profileDir, '.plugin-manager', 'run.json'), JSON.stringify({ pid: process.pid }))
+  const routesLock = []
+  let spawnCalls = 0
+  let disposeBridge
+  try {
+    plugin.apply(
+      {
+        webServer: {
+          getOrigin: () => origin,
+          register: (route) => {
+            routesLock.push(route)
+            return () => {}
+          },
+        },
+        connection: { requestRejection: () => undefined },
+        logger: () => ({ info: () => {}, warn: () => {}, error: () => {} }),
+        effect: (fn) => {
+          disposeBridge = fn()
+          return disposeBridge
+        },
+      },
+      undefined,
+      {
+        detectTarget: () => ({
+          mode: 'desktop',
+          platform: 'darwin',
+          appPath: '/Applications/DeepSeekRuntime.app',
+          appId: 'com.deepseek.dsh',
+          mainBinary: '/Applications/DeepSeekRuntime.app/Contents/MacOS/DeepSeekRuntime',
+          mainPid: 4000,
+          hostPid: 4242,
+          diagnostics: { platform: 'darwin', reason: null },
+        }),
+        helperDirectory: helperDir,
+        profileDir,
+        inspectActiveWork: () => ({ available: true, active: false, tasks: 0, jobs: 0 }),
+        spawnHelper: async () => {
+          spawnCalls += 1
+          return { pid: 999999, started: true }
+        },
+      },
+    )
+    const statusHandler = routesLock.find((route) => route.path === '/api/dsh-restart/status').handler
+    const restartHandler = routesLock.find((route) => route.path === '/api/dsh-restart/restart').handler
+    const statusRes = await callPeer(statusHandler, { method: 'GET', headers: { origin } }, { id: 'p1' })
+    const value = statusRes.json().value
+    assert.deepEqual(value.installLock, { locked: true, pid: process.pid })
+    const locked = await callPeer(
+      restartHandler,
+      {
+        method: 'POST',
+        headers: { origin },
+        body: JSON.stringify({ token: value.token, force: true }),
+      },
+      { id: 'p1' },
+    )
+    assert.equal(locked.statusCode, 409, 'force must not override a live plugin installation lock')
+    assert.equal(locked.json().error.code, 'restart/installation-in-progress')
+    assert.equal(spawnCalls, 0)
+    console.log('ok: a live plugin-manager lock blocks restart even when forced')
+  } finally {
+    if (typeof disposeBridge === 'function') disposeBridge()
+    rmSync(scratch, { recursive: true, force: true })
+  }
 }
 
 console.log('\nALL HOST TESTS PASSED')

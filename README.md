@@ -36,9 +36,13 @@ why, and nothing is killed.
 ## Behavior
 
 1. Click the sidebar button → a dialog asks for confirmation and explains the impact for the current
-   shape (the desktop app quits completely).
-2. On confirmation the host answers `202` immediately — it has to, because the process is about to
-   die and the page needs the response — and a detached helper takes over.
+   shape (the desktop app quits completely). It also reads active agent turns, background jobs and
+   the plugin-manager install lock. With active work the first confirmation sends a normal request;
+   the host answers `409 restart/busy`, the dialog offers **Restart anyway**, and only that second
+   confirmation carries `force: true`. A live install/removal lock is a hard stop and cannot be forced.
+2. On confirmation the host first writes a `requested` receipt, then answers `202` immediately — it
+   has to, because the process is about to die and the page needs the response — and a detached
+   helper takes over.
 3. The helper branches by shape:
    - **desktop (macOS)**: ask the app to quit through the standard quit AppleEvent → wait for the main
      process to disappear (up to 90 s; if the quit confirmation was cancelled it logs
@@ -53,9 +57,16 @@ why, and nothing is killed.
      directly with a clean environment → require the new main process to stay alive.
    - **cli**: stop the current host's process tree → wait for exit → spawn again with the original
      argv and working directory → confirm the replacement stays alive.
-4. In web mode the page polls `/api/dsh-restart/status` every 1.2 s and calls `location.reload()` as
-   soon as `hostPid` changes; after 25 s it hints that the app may be showing a quit confirmation, and
-   after 120 s it asks for a manual refresh.
+4. In web mode the page polls `/api/dsh-restart/status` every 1.2 s. A changed `hostPid` **or**
+   `bootId` (pid plus process start time) counts as a new host, and the page navigates with
+   `location.replace()` carrying a one-time `dsh-restart-reload` query so an Electron-cached old
+   document cannot survive. After 25 s it hints that the app may be showing a quit confirmation; after
+   120 s it asks for a manual refresh.
+5. The helper finishes the receipt with `succeeded`, `failed` or `cancelled`, total duration and (in
+   CLI mode) the replacement pid. If the matched receipt turns failed or cancelled while the old host
+   is still answering, the dialog reports the reason and log path immediately instead of waiting out
+   the timeout. After a successful reload a dismissible, auto-hiding bottom-right notice shows the
+   outcome and duration.
 
 The full timing table is under [Environment switches](#environment-switches).
 
@@ -116,7 +127,29 @@ Both endpoints live under `/api/dsh-restart` and answer `{ok:true,value}` or
     "delayMs": 900,             // delay before the helper acts (200–10000)
     "dryRun": false,
     "restarting": false,        // a helper is already running
-    "lastRequest": null,        // {at, mode, helperPid, logPath} of the last restart
+    "bootId": "4242-1766892000000", // this host's identity: pid + process start time
+    "busy": {                   // active work; available:false means unavailable/failed and is treated as clear
+      "available": true,
+      "active": true,
+      "tasks": 1,               // agents with status running or pending inbox work
+      "jobs": 2                 // running / stopping background jobs, deduplicated by id
+    },
+    "installLock": { "locked": false }, // live pid from <profile>/.plugin-manager/run.json
+    "lastRestart": {            // per-profile latest receipt, or null
+      "id": "…",                // random id for this restart round
+      "state": "succeeded",     // requested | running | succeeded | failed | cancelled
+      "mode": "desktop",
+      "hostPid": 4242,          // the old host that requested the restart
+      "mainPid": 4000,
+      "logPath": "/var/folders/.../dsh-restart/restart-….log",
+      "requestedAt": "2026-12-28T…Z",
+      "startedAtMs": 1766892000900,
+      "finishedAtMs": 1766892010200,
+      "durationMs": 9300,       // total time on terminal states
+      "newPid": 5252,           // replacement pid for successful CLI restarts
+      "reason": "relaunch-failed" // cancelled/failed only; see below
+    },
+    "lastRequest": null,        // {id, at, mode, helperPid, logPath} of the last request
     "logDirectory": "/var/folders/.../dsh-restart",
     "token": "…",               // required by POST /restart
     "diagnostics": { "platform": "darwin", "entry": "…", "pid": 4242, "ppid": 4000 }
@@ -128,19 +161,20 @@ Both endpoints live under `/api/dsh-restart` and answer `{ok:true,value}` or
 
 ### `POST /api/dsh-restart/restart`
 
-The body is optional and may override two things:
+The body is optional and may override:
 
 ```jsonc
-{ "token": "…", "dryRun": true, "delayMs": 1500 }
+{ "token": "…", "dryRun": true, "delayMs": 1500, "force": true }
 ```
 
 `token` is mandatory (see below). `dryRun` forces a dry run for this call only; `delayMs` is clamped
-to 200–10000 ms.
+to 200–10000 ms; `force` is only for acknowledging the busy prompt and bypassing `restart/busy` — it
+**never** bypasses the install lock.
 
 | Status | Code | Meaning |
 |---|---|---|
-| 202 | — | `{accepted:true, mode, helperPid, logPath}` — the helper owns the restart now |
-| 202 | — | `{alreadyRequested:true}` — a restart is already in flight; nothing new started |
+| 202 | — | `{accepted:true, mode, helperPid, logPath, restartId}` — the helper owns the restart now |
+| 202 | — | `{alreadyRequested:true, restarting:true, restartId}` — a restart is already in flight; nothing new started |
 | 200 | — | dry run: `{accepted:false, dryRun:true, plan:{…}}`; nothing was killed or launched |
 | 400 | `bridge/invalid-body` | body is not a JSON object |
 | 403 | `bridge/forbidden` | peer, `Host`, `Sec-Fetch-Site` or `Origin` is not trusted |
@@ -148,10 +182,26 @@ to 200–10000 ms.
 | 405 | `bridge/method-not-allowed` | the restart endpoint was called with something other than POST |
 | 408 | `bridge/body-timeout` | request body was not fully received within 10 s |
 | 409 | `restart/unsupported` | this process cannot restart itself; `diagnostics` says why |
+| 409 | `restart/busy` | active tasks/jobs; top-level `busy:{available,active,tasks,jobs}` and `forceable:true`; retry with `force:true` after the user confirms |
+| 409 | `restart/installation-in-progress` | the plugin-manager install/removal lock pid is alive; top-level `installLock:{locked:true,pid}`; `force` does not bypass it |
 | 413 | `bridge/body-too-large` | body exceeded 16 KiB |
 | 500 | `restart/spawn-failed` | the helper process could not be spawned |
 | 500 | `restart/helper-exited` | the helper died before writing its first log line |
 | 500 | `bridge/failed` | the route handler threw (including request stream errors); the reason is in the plugin log |
+
+Possible `lastRestart.reason` values: `quit-not-confirmed`, `relaunch-failed`,
+`process-table-unreadable`, `helper-exited`, `spawn-failed`, `helper-error`, `unsupported-platform`.
+Receipts live in the local helper temp directory (file name namespaced by a hash of the profile) and
+contain pids, state, duration, reason, log path and the replacement pid — **never the token, request
+headers or environment**. A receipt write that fails never affects the restart itself.
+
+Active-work probing is best-effort and read-only: background jobs are counted with
+`ctx.get('jobs').list(caller)` for each live agent and deduplicated by id; agent activity reads
+runtime `status === 'running'` or pending `inbox.nextTurn/nextStep` entries (these fields are not
+guaranteed by the public DSH 0.4 type). Missing services, unexpected shapes or a throwing probe return
+`available:false, active:false` and are treated as clear — a broken preflight must never disable the
+button. A dead install-lock pid or a corrupt `run.json` is also treated as clear, and the plugin never
+deletes or modifies the manager's own files.
 
 ### Security
 
@@ -236,11 +286,14 @@ Four suites:
   environment cleaning, app-process matching, logging) plus the "an unreadable process table is
   unknown, never empty" contract.
 - `test/host.test.mjs` — route registration, loopback/Origin/method/body validation, the status token,
-  macOS/Windows carrier detection, unsupported platforms, target-file shape.
+  macOS/Windows carrier detection, unsupported platforms, target-file shape, active-work/install-lock
+  preflight, the busy second confirmation and receipt creation.
 - `test/client.test.mjs` — mounts the real components with a tiny React (slots, dialog, confirm,
-  reload after the host pid changes, dry run, error states, i18n).
+  reload after the host pid changes, dry run, error states, i18n), plus busy force confirmation, fast
+  failure from a receipt, bootId detection, cache-busted reload and the post-reload notice.
 - `test/helper.test.mjs` — actually runs `restart.mjs` against a fake CLI process tree and checks that
-  it kills only what it should and confirms the replacement.
+  it kills only what it should and confirms the replacement. The success case also asserts the receipt
+  reaches `succeeded` with the replacement pid and duration.
 
 CI runs all four on macOS and Linux with Node 20 and 22 (`.github/workflows/test.yml`). The
 `/var` vs `/private/var` case is macOS-only and skips elsewhere. On Linux the helper suite asserts
@@ -295,6 +348,26 @@ Every release is listed in [CHANGELOG.md](./CHANGELOG.md) ([简体中文](./CHAN
   so it can only ask you to open the new address. Fixed ports are fine.
 - Restarting the desktop app necessarily interrupts the current turn/session.
 - Window restore (minimised → normal and focused) is implemented for Windows only.
+- Active task counts rely on DSH runtime agent internals; when those fields are absent only background
+  jobs are counted. An unavailable preflight never blocks a restart.
+
+## Acknowledgements
+
+The 2.5.0 additions were informed by reading other open-source DSH restart plugins on npm. Every
+reference package is MIT licensed:
+
+- [`dsh-restart-now`](https://github.com/Mr54233/dsh-restart-now) (1.5.6): active-task + install-lock
+  preflight, persistent receipts with timings, read-only preflight;
+- [`dsh-restart-and-update`](https://github.com/dolacmeo/dsh-restart-and-update) (1.3.0): one-time
+  query on reload to bypass Electron's cached document;
+- [`@moon16u/dsh-restart`](https://github.com/moon16u/dsh-pouch) (0.4.6): pid + start time to identify
+  a new instance, failure persisted for the next host;
+- [`dsh-restart-worker`](https://github.com/SquirrelJimmy/dsh-restart-worker) (0.6.2): carrying client
+  state across reloads and surfacing actionable errors.
+
+Only small ideas fitting the single-button macOS/Windows desktop + `dsh web` scope were absorbed.
+**No third-party code was copied and no runtime dependency was added.** Watchdogs, a separate recovery
+console, an update centre and automatic chat continuation were deliberately left out.
 
 ## License
 

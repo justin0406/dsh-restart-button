@@ -10,6 +10,11 @@ window.__ModuleLoader__.load({
     const FETCH_TIMEOUT_MS = 8_000
     const RELOAD_TIMEOUT_MS = 120_000
     const SLOW_HINT_MS = 25_000
+    const RESTART_MARKER_KEY = 'dsh-restart/pending-reload'
+    /** 只有刚完成重启才展示回执通知；超过这个时间说明是上次启动的陈年回执。 */
+    const RECEIPT_MAX_AGE_MS = 10 * 60 * 1_000
+    const NOTICE_OK_MS = 8_000
+    const NOTICE_WARN_MS = 15_000
 
     /* ------------------------------------------------------------------ i18n */
 
@@ -25,10 +30,28 @@ window.__ModuleLoader__.load({
       'dialog.waiting': '已请求重启，正在等待新的进程接管…',
       'dialog.slow': '还没有回来；若出现「退出 DeepSeek Harness？」确认框，请选择「退出」。',
       'dialog.confirm': '重启',
+      'dialog.force': '仍然重启',
       'dialog.cancel': '取消',
       'dialog.close': '关闭',
       'dialog.unsupported': '当前运行环境无法自行重启，请手动退出后重新打开。',
       'dialog.dryRun': '当前处于干跑模式，没有真的重启（详见主机日志）。',
+      'dialog.installing': '插件正在安装或卸载，完成后再重启。',
+      'dialog.busySummary': '检测到 {summary}。重启会中断它们。',
+      'dialog.listSeparator': '、',
+      'busy.tasks': '{count} 个进行中的任务',
+      'busy.jobs': '{count} 个后台作业',
+      'notice.ok': 'DSH 已重启完成，用时 {seconds} 秒。',
+      'notice.okGeneric': 'DSH 已重启完成。',
+      'notice.cancelled': '上次重启已取消，DSH 未退出。',
+      'notice.failed': '上次重启未完成：{reason}。详情见主机日志：{log}',
+      'reason.quit-not-confirmed': '退出确认被取消或超时',
+      'reason.relaunch-failed': '未能拉起新的 DSH 实例，请手动打开',
+      'reason.process-table-unreadable': '进程状态不可读，无法确认重启结果',
+      'reason.helper-exited': '重启助手在开始前退出',
+      'reason.spawn-failed': '重启助手启动失败',
+      'reason.helper-error': '重启助手执行异常',
+      'reason.unsupported-platform': '当前平台不支持',
+      'reason.unknown': '未知原因',
       'error.forbidden': '请求被拒绝：只允许本机页面调用。',
       'error.unauthorized': '这个页面没有被 DSH 授权，请刷新页面或重新打开应用后再试。',
       'error.token': '校验失败：请关闭弹窗后重新点击按钮再试。',
@@ -51,10 +74,28 @@ window.__ModuleLoader__.load({
       'dialog.waiting': 'Restart requested; waiting for the new process…',
       'dialog.slow': 'Still not back. If a "Quit DeepSeek Harness?" dialog is open, choose Quit.',
       'dialog.confirm': 'Restart',
+      'dialog.force': 'Restart anyway',
       'dialog.cancel': 'Cancel',
       'dialog.close': 'Close',
       'dialog.unsupported': 'This runtime cannot restart itself; quit and reopen the app manually.',
       'dialog.dryRun': 'Dry-run mode is on: nothing was restarted (see the host log).',
+      'dialog.installing': 'A plugin installation or removal is in progress. Restart after it finishes.',
+      'dialog.busySummary': 'Detected {summary}. Restarting will interrupt them.',
+      'dialog.listSeparator': ', ',
+      'busy.tasks': '{count} running task(s)',
+      'busy.jobs': '{count} background job(s)',
+      'notice.ok': 'DSH restarted successfully in {seconds}s.',
+      'notice.okGeneric': 'DSH restarted successfully.',
+      'notice.cancelled': 'The previous restart was cancelled; DSH stayed open.',
+      'notice.failed': 'The previous restart did not finish: {reason}. See the host log: {log}',
+      'reason.quit-not-confirmed': 'quit confirmation cancelled or timed out',
+      'reason.relaunch-failed': 'the new DSH instance could not be launched; open it manually',
+      'reason.process-table-unreadable': 'process state was unreadable, so the outcome is unknown',
+      'reason.helper-exited': 'the restart helper exited before starting',
+      'reason.spawn-failed': 'the restart helper could not be started',
+      'reason.helper-error': 'the restart helper failed unexpectedly',
+      'reason.unsupported-platform': 'this platform is not supported',
+      'reason.unknown': 'unknown reason',
       'error.forbidden': 'Request refused: only local pages may call this.',
       'error.unauthorized': 'This page is not authorised by DSH. Reload the page or reopen the app and try again.',
       'error.token': 'Verification failed: close the dialog and click the button again.',
@@ -65,13 +106,72 @@ window.__ModuleLoader__.load({
       'error.generic': 'Restart failed.',
     }
 
+    const fmt = (t, key, params) =>
+      Object.entries(params ?? {}).reduce(
+        (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
+        t(key),
+      )
+
+    const describeBusy = (t, busy) => {
+      const parts = []
+      if (Number.isFinite(busy?.tasks) && busy.tasks > 0) {
+        parts.push(fmt(t, 'busy.tasks', { count: busy.tasks }))
+      }
+      if (Number.isFinite(busy?.jobs) && busy.jobs > 0) {
+        parts.push(fmt(t, 'busy.jobs', { count: busy.jobs }))
+      }
+      return parts.length === 0 ? null : fmt(t, 'dialog.busySummary', { summary: parts.join(t('dialog.listSeparator')) })
+    }
+
+    const describeReceiptReason = (t, reason) => {
+      const known = new Set([
+        'quit-not-confirmed',
+        'relaunch-failed',
+        'process-table-unreadable',
+        'helper-exited',
+        'spawn-failed',
+        'helper-error',
+        'unsupported-platform',
+      ])
+      return t(`reason.${known.has(reason) ? reason : 'unknown'}`)
+    }
+
+    /** 终态回执 => 通知文案；仍在进行中的回执不产生通知。 */
+    const describeReceiptNotice = (t, receipt) => {
+      if (receipt === null || typeof receipt !== 'object') return null
+      if (receipt.state === 'succeeded') {
+        const text = Number.isFinite(receipt.durationMs)
+          ? fmt(t, 'notice.ok', { seconds: Math.max(1, Math.round(receipt.durationMs / 1000)) })
+          : t('notice.okGeneric')
+        return { tone: 'ok', text }
+      }
+      if (receipt.state === 'cancelled') return { tone: 'warn', text: t('notice.cancelled') }
+      if (receipt.state === 'failed') {
+        const log = typeof receipt.logPath === 'string' && receipt.logPath !== '' ? receipt.logPath : '—'
+        return {
+          tone: 'warn',
+          text: fmt(t, 'notice.failed', { reason: describeReceiptReason(t, receipt.reason), log }),
+        }
+      }
+      return null
+    }
+
     /* ----------------------------------------------------------------- store */
 
     // Every update replaces the snapshot object: React only re-renders when the
     // value returned by getSnapshot is a new reference, so mutating one object
     // in place would leave the dialog permanently stale (it opens late and then
     // never closes).
-    const initial = Object.freeze({ open: false, phase: 'idle', status: null, error: null, errorDetail: null, slow: false })
+    const initial = Object.freeze({
+      open: false,
+      phase: 'idle',
+      status: null,
+      error: null,
+      errorDetail: null,
+      slow: false,
+      busy: null,
+      notice: null,
+    })
     let store = initial
     const listeners = new Set()
 
@@ -99,16 +199,78 @@ window.__ModuleLoader__.load({
     let generation = 0
     let pollTimer = null
     let slowTimer = null
+    let noticeTimer = null
     const clearTimers = () => {
       if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null }
       if (slowTimer !== null) { clearTimeout(slowTimer); slowTimer = null }
+    }
+    const showNotice = (notice) => {
+      if (noticeTimer !== null) clearTimeout(noticeTimer)
+      patch({ notice })
+      noticeTimer = setTimeout(() => {
+        noticeTimer = null
+        if (store.notice === notice) patch({ notice: null })
+      }, notice.tone === 'ok' ? NOTICE_OK_MS : NOTICE_WARN_MS)
+      noticeTimer?.unref?.()
+    }
+    const dismissNotice = () => {
+      if (noticeTimer !== null) { clearTimeout(noticeTimer); noticeTimer = null }
+      patch({ notice: null })
     }
 
     const reset = () => {
       generation += 1
       clearTimers()
-      patch({ open: false, phase: 'idle', status: null, error: null, errorDetail: null, slow: false })
+      patch({ open: false, phase: 'idle', status: null, error: null, errorDetail: null, slow: false, busy: null })
     }
+
+    /**
+     * 重启期间当前页面必然处于「旧文档」状态。Electron 可能直接从缓存恢复旧
+     * index.html，其 __DSH_BOOT__ 指向的插件 bundle 版本戳在新 Host 上已不存在。
+     * 用一次性 query 强制取新文档；sessionStorage 只放发起前的身份与时间，用于
+     * 新页面回来后展示上一次重启的回执，不携带 token 或任何进程信息。
+     */
+    const markPendingReload = (previous) => {
+      try {
+        window.sessionStorage?.setItem(
+          RESTART_MARKER_KEY,
+          JSON.stringify({ fromHostPid: previous.hostPid ?? null, fromBootId: previous.bootId ?? null, at: Date.now() }),
+        )
+      } catch {}
+    }
+    const consumePendingReload = () => {
+      try {
+        const raw = window.sessionStorage?.getItem(RESTART_MARKER_KEY)
+        if (typeof raw !== 'string' || raw === '') return null
+        window.sessionStorage.removeItem(RESTART_MARKER_KEY)
+        const marker = JSON.parse(raw)
+        if (marker === null || typeof marker !== 'object' || !Number.isFinite(marker.at)) return null
+        if (Date.now() - marker.at < 0 || Date.now() - marker.at > RECEIPT_MAX_AGE_MS) return null
+        return marker
+      } catch {
+        return null
+      }
+    }
+    const reloadPage = (previous) => {
+      markPendingReload(previous)
+      try {
+        const location = window.location
+        if (typeof location?.replace === 'function' && typeof location.href === 'string' && location.href !== '') {
+          const url = new URL(location.href)
+          url.searchParams.set('dsh-restart-reload', String(Date.now()))
+          location.replace(url.toString())
+          return
+        }
+      } catch {}
+      window.location.reload()
+    }
+    const hostChanged = (value, previous) =>
+      value.hostPid !== previous.hostPid ||
+      (typeof previous.bootId === 'string' &&
+        previous.bootId !== '' &&
+        typeof value.bootId === 'string' &&
+        value.bootId !== '' &&
+        value.bootId !== previous.bootId)
 
     /* ---------------------------------------------------------------- bridge */
 
@@ -143,6 +305,7 @@ window.__ModuleLoader__.load({
       if (code === 'restart/spawn-failed') return t('error.spawn')
       if (code === 'restart/helper-exited') return t('error.helper')
       if (code === 'restart/unsupported') return t('dialog.unsupported')
+      if (code === 'restart/installation-in-progress') return t('dialog.installing')
       const message = result?.body?.error?.message
       return typeof message === 'string' && message !== '' ? message : t('error.generic')
     }
@@ -150,7 +313,7 @@ window.__ModuleLoader__.load({
     // `watchIdle` 用于 202 alreadyRequested（另一个标签页/上一轮已发起）：此时宿主
     // 可能早已放行守卫（helper 快速退出），若 status 报 restarting=false 且 hostPid
     // 未变，说明那次重启没有生效——立即报错，不要空等 120s 超时。
-    const watchForReplacement = (t, previousHostPid, gen, { watchIdle = false } = {}) => {
+    const watchForReplacement = (t, previous, gen, { watchIdle = false, restartId = null } = {}) => {
       const startedAt = Date.now()
       const tick = async () => {
         if (gen !== generation) return // operation was cancelled
@@ -163,8 +326,26 @@ window.__ModuleLoader__.load({
           if (gen !== generation) return
           const value = result.body?.value
           if (result.status === 200 && value !== undefined) {
-            if (value.hostPid !== previousHostPid) {
-              window.location.reload()
+            if (hostChanged(value, previous)) {
+              reloadPage(previous)
+              return
+            }
+            const receipt = value.lastRestart
+            if (
+              typeof restartId === 'string' &&
+              receipt !== null &&
+              typeof receipt === 'object' &&
+              receipt.id === restartId &&
+              (receipt.state === 'failed' || receipt.state === 'cancelled')
+            ) {
+              clearTimers()
+              const detail = describeReceiptNotice(t, receipt)
+              patch({
+                phase: 'error',
+                error: detail?.text ?? t('error.generic'),
+                errorDetail: `restart/${receipt.state}`,
+                slow: false,
+              })
               return
             }
             if (watchIdle && value.restarting !== true) {
@@ -180,21 +361,28 @@ window.__ModuleLoader__.load({
       pollTimer = setTimeout(tick, POLL_MS)
     }
 
-    const requestRestart = async (t) => {
+    const requestRestart = async (t, { force = false } = {}) => {
       const gen = ++generation
       clearTimers()
-      const previousHostPid = store.status?.hostPid ?? null
+      const previous = {
+        hostPid: store.status?.hostPid ?? null,
+        bootId: store.status?.bootId ?? null,
+      }
       const token = store.status?.token
-      patch({ phase: 'starting', error: null, errorDetail: null, slow: false })
+      patch({ phase: 'starting', error: null, errorDetail: null, slow: false, busy: null })
       let result
       try {
-        result = await callBridge('restart', { token })
+        result = await callBridge('restart', { token, ...(force ? { force: true } : {}) })
       } catch {
         if (gen !== generation) return
         patch({ phase: 'error', error: t('error.generic'), errorDetail: 'network', slow: false })
         return
       }
       if (gen !== generation) return // user closed the dialog while we waited
+      if (result.status === 409 && result.body?.error?.code === 'restart/busy') {
+        patch({ phase: 'busy', busy: result.body.busy ?? null, error: null, errorDetail: null, slow: false })
+        return
+      }
       if (result.status !== 202 && result.status !== 200) {
         patch({ phase: 'error', error: describeFailure(t, result), errorDetail: result.body?.error?.code ?? null, slow: false })
         return
@@ -209,18 +397,19 @@ window.__ModuleLoader__.load({
         return
       }
       const alreadyRequested = result.body?.value?.alreadyRequested === true
+      const restartId = typeof result.body?.value?.restartId === 'string' ? result.body.value.restartId : null
       patch({ phase: 'waiting' })
       slowTimer = setTimeout(() => {
         if (gen !== generation) return
         if (store.phase === 'waiting') patch({ slow: true })
       }, SLOW_HINT_MS)
-      watchForReplacement(t, previousHostPid, gen, { watchIdle: alreadyRequested })
+      watchForReplacement(t, previous, gen, { watchIdle: alreadyRequested, restartId })
     }
 
     const openDialog = async (t) => {
       const gen = ++generation
       clearTimers()
-      patch({ open: true, phase: 'checking', status: null, error: null, errorDetail: null, slow: false })
+      patch({ open: true, phase: 'checking', status: null, error: null, errorDetail: null, slow: false, busy: null })
       try {
         const result = await callBridge('status', {})
         if (gen !== generation) return
@@ -282,7 +471,7 @@ window.__ModuleLoader__.load({
       const state = useSyncExternalStore(subscribe, snapshot, snapshot)
       const t = ctxLocale.bind(NS)
       const compact = props?.wide === false
-      const busy = state.phase === 'starting' || state.phase === 'waiting'
+      const busy = state.phase === 'starting' || state.phase === 'waiting' || state.phase === 'busy'
       return h(
         'button',
         {
@@ -367,6 +556,13 @@ window.__ModuleLoader__.load({
       const supported = state.status?.supported === true
       const busy = state.phase === 'starting' || state.phase === 'waiting'
       const canConfirm = state.phase === 'confirm' && supported
+      const canForce = state.phase === 'busy'
+      const busySummary =
+        state.phase === 'busy'
+          ? describeBusy(t, state.busy)
+          : state.phase === 'confirm' && state.status?.busy?.active === true
+            ? describeBusy(t, state.status.busy)
+            : null
 
       const onConfirm = useCallback(() => {
         requestRestart(ctxLocale.bind(NS))
@@ -387,7 +583,53 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('keydown', onKeyDown, true)
       }, [open])
 
-      if (!open) return null
+      if (!open) {
+        if (state.notice === null || typeof state.notice !== 'object' || typeof state.notice.text !== 'string') {
+          return null
+        }
+        return h(
+          'div',
+          {
+            role: 'status',
+            'data-dsh-restart-notice': state.notice.tone === 'ok' ? 'ok' : 'warn',
+            style: {
+              position: 'fixed',
+              right: 24,
+              bottom: 24,
+              zIndex: 2_147_483_000,
+              pointerEvents: 'auto',
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 10,
+              maxWidth: 'min(460px, 90vw)',
+              padding: '10px 12px 10px 14px',
+              borderRadius: 12,
+              border: '1px solid var(--dsw-alias-border-l3, rgba(0,0,0,0.12))',
+              borderLeft: `3px solid ${state.notice.tone === 'ok' ? 'var(--dsw-alias-status-success, #16a34a)' : 'var(--dsw-alias-state-error-primary, #dc2626)'}`,
+              background: 'var(--dsw-alias-bg-layer-1, #ffffff)',
+              color: 'var(--dsw-alias-label-primary, #1f2328)',
+              boxShadow: '0 10px 30px rgba(0, 0, 0, 0.16)',
+              fontFamily: 'inherit',
+              fontSize: 13,
+              lineHeight: '20px',
+              wordBreak: 'break-word',
+            },
+          },
+          h('span', { style: { flex: 1 } }, state.notice.text),
+          h(
+            'button',
+            {
+              type: 'button',
+              'data-dsh-restart-notice-close': '',
+              'aria-label': t('dialog.close'),
+              title: t('dialog.close'),
+              onClick: dismissNotice,
+              style: { ...plainButton, flex: 'none', width: 20, height: 20, justifyContent: 'center', fontSize: 15, opacity: 0.7 },
+            },
+            '×',
+          ),
+        )
+      }
 
       const panel = h(
         'div',
@@ -422,6 +664,7 @@ window.__ModuleLoader__.load({
         state.phase === 'starting' ? h(Notice, null, t('dialog.busy')) : null,
         state.phase === 'waiting' ? h(Notice, null, t('dialog.waiting')) : null,
         state.slow ? h(Notice, null, t('dialog.slow')) : null,
+        busySummary === null ? null : h(Notice, null, busySummary),
         state.phase === 'error' && typeof state.error === 'string' ? h(Notice, { tone: 'error' }, state.error) : null,
         state.phase === 'confirm' && supported === false ? h(Notice, { tone: 'error' }, t('dialog.unsupported')) : null,
         h(
@@ -444,13 +687,13 @@ window.__ModuleLoader__.load({
             },
             t('dialog.cancel'),
           ),
-          canConfirm
+          canConfirm || canForce
             ? h(
                 'button',
                 {
                   type: 'button',
                   'data-dsh-restart-confirm': '',
-                  onClick: onConfirm,
+                  onClick: canForce ? () => requestRestart(ctxLocale.bind(NS), { force: true }) : onConfirm,
                   style: {
                     ...plainButton,
                     background: 'var(--dsw-alias-button-primary-fill, #1f2328)',
@@ -463,7 +706,7 @@ window.__ModuleLoader__.load({
                     justifyContent: 'center',
                   },
                 },
-                t('dialog.confirm'),
+                canForce ? t('dialog.force') : t('dialog.confirm'),
               )
             : null,
         ),
@@ -499,12 +742,37 @@ window.__ModuleLoader__.load({
     let subscribeLocale
     let getLocaleActive
 
+    /**
+     * 刚从重启后的页面回来：确认当前宿主确实换了实例，再把最后一轮回执显示成
+     * 一条短暂通知。回执缺失时只报成功，不猜测失败原因。
+     */
+    const checkReloadOutcome = async (pending) => {
+      const previous = { hostPid: pending.fromHostPid ?? null, bootId: pending.fromBootId ?? null }
+      let result
+      try {
+        result = await callBridge('status', {})
+      } catch {
+        return
+      }
+      const value = result.body?.value
+      if (result.status !== 200 || value === undefined || !hostChanged(value, previous)) return
+      const t = ctxLocale.bind(NS)
+      const notice = describeReceiptNotice(t, value.lastRestart) ?? { tone: 'ok', text: t('notice.okGeneric') }
+      showNotice(notice)
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctxLocale = ctx.locale
         subscribeLocale = ctx.locale.subscribe.bind(ctx.locale)
         getLocaleActive = () => ctxLocale.getSnapshot().active
+        const pending = consumePendingReload()
+        if (pending !== null) {
+          Promise.resolve()
+            .then(() => checkReloadOutcome(pending))
+            .catch(() => {})
+        }
 
         ctx.effect(() => {
           const offZh = ctx.locale.register(NS, 'zh', zh)
@@ -547,5 +815,6 @@ window.__ModuleLoader__.load({
         )
       },
     }
+
   },
 })

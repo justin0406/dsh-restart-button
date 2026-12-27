@@ -32,7 +32,11 @@ Both endpoints live under `/api/dsh-restart` and answer `{ok:true,value}` or
     "delayMs": 900,             // delay before the helper acts (200–10000)
     "dryRun": false,
     "restarting": false,        // a helper is already running
-    "lastRequest": null,        // {at, mode, helperPid, logPath} of the last restart
+    "bootId": "4242-1766892000000", // host identity: pid + process start time
+    "busy": { "available": true, "active": true, "tasks": 1, "jobs": 2 }, // active agents / background jobs
+    "installLock": { "locked": false }, // true while a live plugin-manager pid holds the install lock
+    "lastRestart": { "id": "…", "state": "succeeded", "durationMs": 9300, "newPid": 5252 }, // latest receipt or null
+    "lastRequest": null,        // {id, at, mode, helperPid, logPath} of the last request
     "logDirectory": "/var/folders/.../dsh-restart",
     "token": "…",               // required by POST /restart
     "diagnostics": { "platform": "darwin", "entry": "…", "pid": 4242, "ppid": 4000 }
@@ -44,19 +48,20 @@ Both endpoints live under `/api/dsh-restart` and answer `{ok:true,value}` or
 
 ### `POST /api/dsh-restart/restart`
 
-The body is optional and may override two things:
+The body is optional and may override:
 
 ```jsonc
-{ "token": "…", "dryRun": true, "delayMs": 1500 }
+{ "token": "…", "dryRun": true, "delayMs": 1500, "force": true }
 ```
 
 `token` is mandatory (see below). `dryRun` forces a dry run for this call only; `delayMs` is clamped
-to 200–10000 ms.
+to 200–10000 ms; `force` only bypasses `restart/busy` after the user acknowledges active work and
+never bypasses the install lock.
 
 | Status | Code | Meaning |
 |---|---|---|
-| 202 | — | `{accepted:true, mode, helperPid, logPath}` — the helper owns the restart now |
-| 202 | — | `{alreadyRequested:true}` — a restart is already in flight; nothing new started |
+| 202 | — | `{accepted:true, mode, helperPid, logPath, restartId}` — the helper owns the restart now |
+| 202 | — | `{alreadyRequested:true, restarting:true, restartId}` — a restart is already in flight; nothing new started |
 | 200 | — | dry run: `{accepted:false, dryRun:true, plan:{…}}`; nothing was killed or launched |
 | 400 | `bridge/invalid-body` | body is not a JSON object |
 | 403 | `bridge/forbidden` | peer, `Host`, `Sec-Fetch-Site` or `Origin` is not trusted |
@@ -64,10 +69,22 @@ to 200–10000 ms.
 | 405 | `bridge/method-not-allowed` | the restart endpoint was called with something other than POST |
 | 408 | `bridge/body-timeout` | request body was not fully received within 10 s |
 | 409 | `restart/unsupported` | this process cannot restart itself; `diagnostics` says why |
+| 409 | `restart/busy` | active work; top-level `busy` and `forceable:true`; retry with `force:true` after confirmation |
+| 409 | `restart/installation-in-progress` | live install/removal lock; top-level `installLock:{locked:true,pid}`; `force` does not bypass it |
 | 413 | `bridge/body-too-large` | body exceeded 16 KiB |
 | 500 | `restart/spawn-failed` | the helper process could not be spawned |
 | 500 | `restart/helper-exited` | the helper died before writing its first log line |
 | 500 | `bridge/failed` | the route handler threw (including request stream errors); the reason is in the plugin log |
+
+Receipt states are `requested | running | succeeded | failed | cancelled`; failed/cancelled carry a
+`reason` (`quit-not-confirmed`, `relaunch-failed`, `process-table-unreadable`, …), success carries
+`durationMs`, and CLI restarts also carry the replacement `newPid`. Receipts are per-profile under the
+local helper temp directory and never contain the token, request headers or environment.
+
+`busy` is a best-effort read-only probe: background jobs come from `jobs.list(caller)` for each live
+agent (deduplicated by id), while agent activity reads runtime `status` / `inbox` fields (not
+guaranteed by the public DSH 0.4 type). Missing services, probe errors or a corrupt lock file are
+treated as no information and fail open; a live install-lock pid cannot be bypassed with `force`.
 
 ### Security
 

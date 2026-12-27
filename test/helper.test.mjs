@@ -136,7 +136,13 @@ try {
     const host = startFakeHost()
     fakeHosts.push(host)
     await sleep(300)
-    const target = writeTarget(baseTarget(host.pid))
+    const restartId = 'helper-receipt-test'
+    const receiptPath = join(directory, 'last-restart.json')
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({ version: 1, id: restartId, state: 'requested', hostPid: host.pid }),
+    )
+    const target = writeTarget(baseTarget(host.pid, { restartId, receiptPath }))
     const result = await runHelper(target)
     const log = readLog()
     assert.equal(result.code, 0, `helper must exit 0 (stderr: ${result.stderr})\n${log}`)
@@ -144,8 +150,16 @@ try {
     assert.match(log, /relaunched DSH as pid \d+/u, `helper must report the replacement pid:\n${log}`)
     assert.equal(pidAlive(host.pid), false, 'the old host process must be gone')
 
-    // The replacement is a detached node running the fake CLI; find it, prove it
-    // is alive, then stop it so the test leaves nothing behind.
+    // The receipt names the replacement pid. Verify that pid is really a live
+    // process running the fake CLI, then stop it so the test leaves nothing behind.
+    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'))
+    assert.equal(receipt.id, restartId)
+    assert.equal(receipt.state, 'succeeded', 'a successful helper run completes the receipt')
+    assert.ok(Number.isFinite(receipt.durationMs) && receipt.durationMs >= 0)
+    assert.ok(Number.isInteger(receipt.newPid) && receipt.newPid > 0)
+    const replacementPid = receipt.newPid
+    fakeHosts.push({ pid: replacementPid })
+    assert.equal(pidAlive(replacementPid), true, 'the replacement must still be alive')
     const ps = spawn('ps', ['-A', '-o', 'pid=', '-o', 'args='])
     let psOut = ''
     ps.stdout.on('data', (chunk) => {
@@ -156,11 +170,10 @@ try {
       .split('\n')
       .map((line) => /^\s*(\d+)\s+(.*)$/.exec(line))
       .filter(Boolean)
-      .find((match) => match[2].includes(fakeCli) && Number(match[1]) !== process.pid)
-    assert.ok(replacement, 'the helper must have started a replacement process')
-    const replacementPid = Number(replacement[1])
-    fakeHosts.push({ pid: replacementPid })
-    assert.equal(pidAlive(replacementPid), true, 'the replacement must still be alive')
+      .find((match) => Number(match[1]) === replacementPid)
+    assert.ok(replacement, 'the recorded replacement pid must exist')
+    assert.ok(replacement[2].includes(fakeCli), 'the replacement must be running the fake CLI')
+    console.log('ok: helper completes the restart receipt with the replacement pid and duration')
     console.log('ok: CLI restart replaced the host with pid', replacementPid)
   } else if (process.platform === 'win32') {
     console.log('skip: the replacement search needs ps; the Windows path is verified on hardware')

@@ -30,7 +30,11 @@
     "delayMs": 900,             // 助手动作前的延迟（200–10000）
     "dryRun": false,
     "restarting": false,        // 已有助手在跑
-    "lastRequest": null,        // 上次重启的 {at, mode, helperPid, logPath}
+    "bootId": "4242-1766892000000", // 宿主身份：pid + 进程启动时间
+    "busy": { "available": true, "active": true, "tasks": 1, "jobs": 2 }, // 活跃 Agent / 后台作业
+    "installLock": { "locked": false }, // 插件管理器安装锁是否被存活 pid 持有
+    "lastRestart": { "id": "…", "state": "succeeded", "durationMs": 9300, "newPid": 5252 }, // 最近回执，可为 null
+    "lastRequest": null,        // 上次重启的 {id, at, mode, helperPid, logPath}
     "logDirectory": "/var/folders/.../dsh-restart",
     "token": "…",               // POST /restart 必须回传
     "diagnostics": { "platform": "darwin", "entry": "…", "pid": 4242, "ppid": 4000 }
@@ -42,18 +46,19 @@
 
 ### `POST /api/dsh-restart/restart`
 
-请求体可选，可覆盖两项：
+请求体可选，可覆盖：
 
 ```jsonc
-{ "token": "…", "dryRun": true, "delayMs": 1500 }
+{ "token": "…", "dryRun": true, "delayMs": 1500, "force": true }
 ```
 
-`token` 必填（见下文）。`dryRun` 只对本次调用生效；`delayMs` 会被钳制在 200–10000 ms。
+`token` 必填（见下文）。`dryRun` 只对本次调用生效；`delayMs` 会被钳制在 200–10000 ms；`force` 只用于
+用户确认忙碌提示后越过 `restart/busy`，不能越过安装锁。
 
 | 状态码 | code | 含义 |
 |---|---|---|
-| 202 | — | `{accepted:true, mode, helperPid, logPath}`，重启已交给助手 |
-| 202 | — | `{alreadyRequested:true}`，已有重启在跑，本次没有新动作 |
+| 202 | — | `{accepted:true, mode, helperPid, logPath, restartId}`，重启已交给助手 |
+| 202 | — | `{alreadyRequested:true, restarting:true, restartId}`，已有重启在跑，本次没有新动作 |
 | 200 | — | 干跑：`{accepted:false, dryRun:true, plan:{…}}`，没有杀进程也没有拉起 |
 | 400 | `bridge/invalid-body` | 请求体不是 JSON 对象 |
 | 403 | `bridge/forbidden` | 对端、`Host`、`Sec-Fetch-Site` 或 `Origin` 不受信 |
@@ -61,10 +66,20 @@
 | 405 | `bridge/method-not-allowed` | 重启端点用了 POST 以外的方法 |
 | 408 | `bridge/body-timeout` | 请求体未在 10 秒内完整送达 |
 | 409 | `restart/unsupported` | 本进程无法自行重启，`diagnostics` 给出原因 |
+| 409 | `restart/busy` | 有活跃工作：顶层带 `busy` 与 `forceable:true`，用户确认后带 `force:true` 重试 |
+| 409 | `restart/installation-in-progress` | 插件安装/卸载锁仍存活：顶层带 `installLock:{locked:true,pid}`，`force` 无效 |
 | 413 | `bridge/body-too-large` | 请求体超过 16 KiB |
 | 500 | `restart/spawn-failed` | 助手进程无法启动 |
 | 500 | `restart/helper-exited` | 助手在写出第一行日志前就退出了 |
 | 500 | `bridge/failed` | 路由处理器抛出异常（含请求流错误），具体原因见插件日志 |
+
+回执状态为 `requested | running | succeeded | failed | cancelled`；失败或取消时带 `reason`（如
+`quit-not-confirmed`、`relaunch-failed`、`process-table-unreadable`），成功时带 `durationMs`，CLI 模式另有
+新进程 `newPid`。回执按 profile 隔离存放在本机助手临时目录，不含 token、请求头或环境变量。
+
+`busy` 为只读尽力探测：后台作业按每个 live Agent 的 `jobs.list(caller)` 去重计数，Agent 任务读取运行时
+`status` / `inbox` 字段（DSH 0.4 公开类型不保证）。服务缺失、异常或安装锁文件损坏一律按无信息放行，
+不能因为预检故障锁死按钮；存活安装锁 pid 不能被 `force` 绕过。
 
 ### 安全约束
 

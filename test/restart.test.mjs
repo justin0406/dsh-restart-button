@@ -3,7 +3,7 @@
 // what makes the helper platform neutral, so they run on any host.
 import assert from 'node:assert'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -945,5 +945,41 @@ for (const bad of ['', 'com.evil" & quit', 'com.x\nto quit', 'com.a;b', 'com.a b
   assert.equal(restart.isSafeBundleId(bad), false, String(bad))
 }
 console.log('ok: bundle id whitelist rejects anything but plain identifiers')
+
+/* --------------------------------------------------------------- receipts */
+
+{
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-restart-receipt-'))
+  try {
+    const path = join(directory, restart.RECEIPT_FILENAME)
+    assert.equal(restart.readReceipt(path), null, 'a missing receipt is simply absent')
+    const begun = restart.beginReceipt(path, {
+      id: 'r1',
+      mode: 'cli',
+      hostPid: 111,
+      mainPid: null,
+      logPath: '/tmp/x.log',
+      requestedAtMs: 1_000,
+    })
+    assert.equal(begun.state, 'requested')
+    assert.equal(begun.version, 1)
+    assert.equal(begun.requestedAt, '1970-01-01T00:00:01.000Z')
+    const running = restart.updateReceipt(path, 'r1', { state: 'running', helperPid: 222, startedAtMs: 1_100 })
+    assert.equal(running.state, 'running')
+    assert.equal(running.hostPid, 111, 'updates merge into the existing receipt')
+    assert.equal(restart.updateReceipt(path, 'other', { state: 'failed' }), null)
+    assert.equal(restart.readReceipt(path).state, 'running', 'a stale helper cannot overwrite a newer receipt')
+    const done = restart.updateReceipt(path, 'r1', { state: 'succeeded', durationMs: 900, finishedAtMs: 2_000 })
+    assert.equal(done.state, 'succeeded')
+    assert.equal(done.durationMs, 900)
+    assert.equal(done.id, 'r1')
+    writeFileSync(path, '{not json')
+    assert.equal(restart.readReceipt(path), null, 'a corrupt receipt never breaks the caller')
+    assert.equal(restart.updateReceipt(path, 'r1', { state: 'failed' }), null)
+    console.log('ok: restart receipt is atomic, id-guarded and tolerant of corrupt files')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
 
 console.log('\nALL RESTART UNIT TESTS PASSED')
