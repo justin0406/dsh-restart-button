@@ -237,50 +237,390 @@ try {
 
 /* ------------------------------------------------- windows quit hardening */
 
+// DR-6: platform is injected, so the Windows paths are exercised behaviourally
+// on every host with a fake process table, capture and virtual clock.
+
 // 2.2.1: the helper is spawned by the very host it has to kill, so taskkill /T
-// would take the helper down midway through a Windows restart. Keep that out.
-// Normalise the line endings: a Windows checkout turns \n into \r\n, and the
-// ordering assertions below match multi-line source text.
-const helperSource = readFileSync(new URL('../restart.mjs', import.meta.url), 'utf8').replace(
-  /\r\n/gu,
-  '\n',
-)
-assert.ok(
-  !helperSource.includes("'taskkill', ['/PID', String(rootPid), '/T', '/F']"),
-  'stopTree must not use taskkill /T on Windows',
-)
-assert.ok(!helperSource.includes("'/T', '/F'"), 'no taskkill /T anywhere in the helper')
-assert.ok(helperSource.includes('QUIT_GRACE_MS'), 'Windows quit grace period is present')
-console.log('ok: Windows tree kill never uses taskkill /T')
+// would take the helper down midway through a Windows restart. Leaves are
+// killed one by one with /F; `/T` must never be used.
+{
+  const calls = []
+  const table = new Map([
+    [100, { ppid: 4, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+    [200, { ppid: 100, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+    [300, { ppid: 200, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+  ])
+  const target = { appPath: 'C:\\Apps\\DSH\\DSH.exe' }
+  const stopped = await restart.stopTree(100, () => {}, {
+    platform: 'win32',
+    capture: async (command, args) => {
+      calls.push([command, ...args])
+      return ''
+    },
+    processTable: async () => table,
+    verify: (row) => restart.matchesDshIdentity(target, row, 'win32'),
+  })
+  assert.deepEqual(stopped, [300, 200, 100], 'descendants are reported leaves-first, root last')
+  assert.deepEqual(calls.slice(0, 3), [
+    ['taskkill', '/PID', '300', '/F'],
+    ['taskkill', '/PID', '200', '/F'],
+    ['taskkill', '/PID', '100', '/F'],
+  ])
+  assert.ok(calls.every((call) => !call.includes('/T')), 'no taskkill /T anywhere in the helper path')
+  console.log('ok: Windows tree kill uses per-pid taskkill without /T (behaviour)')
+}
 
-// A window close only hides DSH to the tray on Windows, so the polite close has
-// to be followed by a forced teardown. Assert the ordering in the source.
-const polite = helperSource.indexOf('asking ${target.mainPid} to close politely')
-const forced = helperSource.indexOf('DSH hides to the tray instead of quitting')
-assert.ok(polite > 0, 'polite close is logged')
-assert.ok(forced > polite, 'forced teardown follows the polite close')
-console.log('ok: Windows quit path escalates from polite close to forced teardown')
+// A window close only hides DSH to the tray on Windows, so after the polite
+// close the helper waits QUIT_GRACE_MS and then forces the desktop shell down
+// before the host tree (2.3.1: shell first so no recovery dialog flashes).
+{
+  const calls = []
+  const logs = []
+  let clock = 0
+  const alive = new Set([100, 555, 556])
+  const rows = new Map([
+    [100, { ppid: 4, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+    [555, { ppid: 4, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '--expose-internals host.js' }],
+    [556, { ppid: 555, executable: 'C:\\Apps\\DSH\\worker.exe', args: 'worker' }],
+  ])
+  const rt = {
+    platform: 'win32',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    isAlive: (pid) => alive.has(pid),
+    kill: (pid) => {
+      alive.delete(pid)
+    },
+    processTable: async () => {
+      const current = new Map()
+      for (const [pid, row] of rows) if (alive.has(pid)) current.set(pid, row)
+      return current
+    },
+    capture: async (command, args) => {
+      calls.push({ command, args: [...args], at: clock })
+      if (command === 'taskkill' && args[0] === '/PID' && args[2] === '/F') alive.delete(Number(args[1]))
+      return ''
+    },
+    quitGraceMs: 8_000,
+  }
+  const target = { mainPid: 100, hostPid: 555, appPath: 'C:\\Apps\\DSH\\DSH.exe' }
+  await restart.requestQuit(target, (line) => logs.push(line), rt)
+  const polite = calls.find((c) => c.command === 'taskkill' && c.args.length === 2)
+  const forced = calls.filter((c) => c.command === 'taskkill' && c.args[2] === '/F')
+  const shellKill = calls.find((c) => c.args[0] === '/PID' && c.args[1] === '100' && c.args[2] === '/F')
+  const hostKill = calls.find((c) => c.args[0] === '/PID' && c.args[1] === '555' && c.args[2] === '/F')
+  assert.ok(polite, 'polite close (taskkill /PID without /F) is sent first')
+  assert.deepEqual(polite.args, ['/PID', '100'])
+  assert.equal(polite.at, 0)
+  assert.ok(shellKill && shellKill.at >= 8_000, 'forced teardown waits for QUIT_GRACE_MS')
+  assert.ok(hostKill && calls.indexOf(shellKill) < calls.indexOf(hostKill), 'shell is killed before the host tree')
+  assert.ok(forced.every((c) => !c.args.includes('/T')), 'forced teardown never uses /T')
+  assert.ok(logs.some((line) => line.includes('asking 100 to close politely')))
+  assert.ok(logs.some((line) => line.includes('DSH hides to the tray instead of quitting')))
+  assert.ok(logs.some((line) => line.includes('stopping desktop shell process 100 before its host')))
+  assert.equal(alive.size, 0, 'shell, host and worker are all gone')
+  console.log('ok: Windows quit path escalates after QUIT_GRACE_MS, shell before host (behaviour)')
+}
 
-// 2.3.1: the shell shows its fatal recovery dialog whenever its host exits
-// while the shell is still running, so stopping the host first made that
-// dialog flash up on every plugin restart. The forced teardown has to stop the
-// shell before the host.
-const shellStop = helperSource.indexOf('stopping desktop shell process')
-const hostStop = helperSource.indexOf(
-  'await stopTree(target.hostPid, log)\n    await waitFor(async () => (await mainProcessCount(target)) === 0, 8_000, 250)',
+// A polite close the app honours must not escalate to a forced kill.
+{
+  const calls = []
+  const logs = []
+  let clock = 0
+  const alive = new Set([100])
+  const rt = {
+    platform: 'win32',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    isAlive: (pid) => alive.has(pid),
+    processTable: async () =>
+      alive.has(100)
+        ? new Map([[100, { ppid: 4, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }]])
+        : new Map(),
+    capture: async (command, args) => {
+      calls.push([command, ...args])
+      if (command === 'taskkill' && args.length === 2) alive.delete(100)
+      return ''
+    },
+    quitGraceMs: 8_000,
+  }
+  await restart.requestQuit({ mainPid: 100, hostPid: 0, appPath: 'C:\\Apps\\DSH\\DSH.exe' }, (line) => logs.push(line), rt)
+  assert.deepEqual(calls, [['taskkill', '/PID', '100']])
+  assert.ok(logs.some((line) => line.includes('main process exited after the close request')))
+  console.log('ok: Windows quit path stops at the polite close when the app exits')
+}
+
+// Window restore: keep polling on exit code 3 (window not there yet), succeed
+// on 0, and give up immediately on 4 (no WindowPattern).
+{
+  const logs = []
+  let clock = 0
+  const codes = [3, 3, 0]
+  const table = new Map([[100, { ppid: 4, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }]])
+  const rt = {
+    platform: 'win32',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    processTable: async () => table,
+    ensureVisible: async (pid) => {
+      assert.equal(pid, 100)
+      return codes.shift()
+    },
+    windowVisibleTimeoutMs: 90_000,
+  }
+  await restart.focusRestoredWindow({ appPath: 'C:\\Apps\\DSH\\DSH.exe' }, (line) => logs.push(line), rt)
+  assert.deepEqual(codes, [], 'code 3 keeps polling until the window appears (code 0)')
+  assert.equal(clock, 2_000, 'two 1s polls between code 3 and code 0')
+  assert.ok(logs.some((line) => line.includes('restored and focused the window of pid 100')))
+  console.log('ok: window restore keeps polling on exit code 3 and succeeds on 0 (behaviour)')
+}
+{
+  const logs = []
+  let clock = 0
+  let calls = 0
+  const table = new Map([[100, { ppid: 4, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }]])
+  const rt = {
+    platform: 'win32',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    processTable: async () => table,
+    ensureVisible: async () => {
+      calls += 1
+      return 4
+    },
+    windowVisibleTimeoutMs: 90_000,
+  }
+  await restart.focusRestoredWindow({ appPath: 'C:\\Apps\\DSH\\DSH.exe' }, (line) => logs.push(line), rt)
+  assert.equal(calls, 1, 'exit code 4 (no WindowPattern) must stop retrying immediately')
+  assert.equal(clock, 0, 'no polling delay after giving up on code 4')
+  assert.equal(logs.some((line) => line.includes('restored and focused')), false)
+  console.log('ok: window restore gives up immediately on exit code 4 (behaviour)')
+}
+
+// attemptLaunch drives the shared launch loop: retry after an instance comes
+// up and dies, and never launch when the process table is unreadable.
+{
+  const logs = []
+  let clock = 0
+  let live = false
+  let diesAt = null
+  const target = {
+    appPath: '/Applications/DeepSeek Harness.app',
+    mainBinary: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+  }
+  const row = { ppid: 1, args: target.mainBinary }
+  const rt = {
+    platform: 'darwin',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+      if (diesAt !== null && clock >= diesAt) live = false
+    },
+    processTable: async () => (live ? new Map([[4000, row]]) : new Map()),
+    launchWaitMs: 100,
+    confirmMs: 600,
+  }
+  const launches = []
+  const outcome = await restart.attemptLaunch({
+    target,
+    log: (line) => logs.push(line),
+    rt,
+    times: 2,
+    launcher: () => {
+      launches.push(clock)
+      live = true
+      diesAt = launches.length === 1 ? clock + 300 : null
+    },
+    notAppearedLog: (attempt) => `no live instance after attempt ${attempt}`,
+    diedLog: (attempt) => `instance came up and exited again (attempt ${attempt})`,
+    successLog: (attempt) => `relaunched ${target.appPath} (attempt ${attempt})`,
+    retryDelayMs: 3_000,
+  })
+  assert.equal(outcome.outcome, 'launched')
+  assert.equal(outcome.attempts, 2)
+  assert.equal(launches.length, 2, 'first attempt came up and died; second stayed alive')
+  assert.ok(logs.includes('instance came up and exited again (attempt 1)'))
+  assert.ok(logs.includes(`relaunched ${target.appPath} (attempt 2)`))
+  console.log('ok: attemptLaunch retries after an instance dies and returns launched (behaviour)')
+}
+{
+  const logs = []
+  let launched = 0
+  const outcome = await restart.attemptLaunch({
+    target: { appPath: 'C:\\Apps\\DSH\\DSH.exe' },
+    log: (line) => logs.push(line),
+    rt: { platform: 'win32', processTable: async () => null },
+    times: 2,
+    launcher: () => {
+      launched += 1
+    },
+    notAppearedLog: () => 'x',
+    diedLog: () => 'x',
+    successLog: () => 'x',
+  })
+  assert.equal(outcome.outcome, 'unreadable')
+  assert.equal(launched, 0, 'an unreadable process table must never launch')
+  assert.ok(logs.some((line) => line.includes('process table unreadable; not launching')))
+  console.log('ok: attemptLaunch refuses to launch when the process table is unreadable')
+}
+
+/* ------------------------------------------------- process identity (DR-3) */
+
+const darwinTarget = {
+  appPath: '/Applications/DeepSeek Harness.app',
+  mainBinary: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+}
+assert.equal(restart.matchesDshIdentity(darwinTarget, { args: darwinTarget.mainBinary }, 'darwin'), true)
+assert.equal(
+  restart.matchesDshIdentity(
+    darwinTarget,
+    { args: `${darwinTarget.mainBinary} --expose-internals /app/@deepseek-ai/dsh-desktop-host/lib/index.js` },
+    'darwin',
+  ),
+  true,
 )
-assert.ok(shellStop > 0, 'forced teardown stops the desktop shell')
-assert.ok(hostStop > shellStop, 'forced teardown stops the shell before the host')
-console.log('ok: forced teardown takes the desktop shell down before its host')
+assert.equal(restart.matchesDshIdentity(darwinTarget, { args: '/usr/bin/curl http://example.com' }, 'darwin'), false)
+assert.equal(
+  restart.matchesDshIdentity(darwinTarget, { args: '/usr/bin/DeepSeek Harness Helper' }, 'darwin'),
+  false,
+  'a binary outside the bundle with a similar name is not the main binary',
+)
+assert.equal(
+  restart.matchesDshIdentity(
+    { appPath: '/usr/local/bin/node' },
+    { args: '/usr/local/bin/node /opt/dsh/node_modules/@deepseek-ai/dsh/lib/cli.js web' },
+    'darwin',
+  ),
+  true,
+  'CLI carrier is recognised by the @deepseek-ai/dsh package entry',
+)
+assert.equal(
+  restart.matchesDshIdentity({ appPath: '/usr/local/bin/node' }, { args: '/usr/local/bin/node /home/x/other.js' }, 'darwin'),
+  false,
+)
+assert.equal(
+  restart.matchesDshIdentity({ appPath: '/usr/local/bin/dsh' }, { args: '/usr/local/bin/dsh web' }, 'darwin'),
+  true,
+)
+assert.equal(restart.matchesDshIdentity(darwinTarget, undefined, 'darwin'), false)
+assert.equal(restart.matchesDshIdentity(darwinTarget, { args: '' }, 'darwin'), false)
+const winIdentityTarget = { appPath: 'C:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe' }
+assert.equal(
+  restart.matchesDshIdentity(winIdentityTarget, { executable: 'c:\\program files\\deepseek harness\\deepseek harness.exe' }, 'win32'),
+  true,
+)
+assert.equal(restart.matchesDshIdentity(winIdentityTarget, { executable: 'C:\\Windows\\notepad.exe' }, 'win32'), false)
+assert.equal(restart.matchesDshIdentity(winIdentityTarget, { executable: '' }, 'win32'), false)
+console.log('ok: process identity matcher recognises DSH carriers and rejects unrelated processes')
 
-// The window-restore loop must give up on exit code 4 (no WindowPattern) and
-// keep polling on 3 (window not there yet). The old table waited on 4 and
-// bailed on 3, which meant a successful restart spun for 90 s.
-const giveUp = /if \(code === 4\) return/u
-assert.ok(giveUp.test(helperSource), 'window restore must stop retrying on exit code 4')
-assert.ok(!/code === 3 \|\|/u.test(helperSource), 'window restore must keep polling on exit code 3')
-assert.ok(!/code === 5/u.test(helperSource), 'exit code 5 is not produced by the script')
-console.log('ok: window restore retries on 3 and gives up on 4')
+// A recycled pid (now an unrelated process) must never be signalled.
+{
+  const kills = []
+  const logs = []
+  const table = new Map([
+    [4242, { ppid: 1, args: '/usr/bin/unrelated-daemon --serve' }],
+    [4243, { ppid: 4242, args: '/usr/bin/unrelated-daemon worker' }],
+  ])
+  const stopped = await restart.stopTree(4242, (line) => logs.push(line), {
+    platform: 'darwin',
+    processTable: async () => table,
+    kill: (pid, signal) => kills.push([pid, signal]),
+    isAlive: () => true,
+    verify: (row) => restart.matchesDshIdentity(darwinTarget, row, 'darwin'),
+  })
+  assert.deepEqual(stopped, [])
+  assert.deepEqual(kills, [], 'a recycled pid must never be signalled')
+  assert.ok(logs.includes('pid 4242 no longer is DSH; skipping'))
+  console.log('ok: stopTree skips a recycled pid whose identity no longer matches')
+}
+
+// A verified DSH tree is still stopped leaves-first.
+{
+  const kills = []
+  let clock = 0
+  const alive = new Set([4242, 4300])
+  const rows = new Map([
+    [4242, { ppid: 1, args: `${darwinTarget.mainBinary} --expose-internals /x/@deepseek-ai/dsh-desktop-host/lib/index.js` }],
+    [4300, { ppid: 4242, args: `${darwinTarget.appPath}/Contents/Frameworks/Helper.app/Contents/MacOS/Helper` }],
+  ])
+  const stopped = await restart.stopTree(4242, () => {}, {
+    platform: 'darwin',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    processTable: async () => {
+      const current = new Map()
+      for (const [pid, row] of rows) if (alive.has(pid)) current.set(pid, row)
+      return current.size === 0 ? null : current
+    },
+    kill: (pid, signal) => {
+      kills.push([pid, signal])
+      if (signal === 'SIGTERM') alive.delete(pid)
+    },
+    isAlive: (pid) => alive.has(pid),
+    verify: (row) => restart.matchesDshIdentity(darwinTarget, row, 'darwin'),
+  })
+  assert.deepEqual(stopped, [4300, 4242], 'descendants first, root last')
+  assert.deepEqual(kills, [[4300, 'SIGTERM'], [4242, 'SIGTERM']])
+  console.log('ok: stopTree stops a verified DSH tree leaves-first')
+}
+
+// restartCli: a stale hostPid recycled by an unrelated process is left alone,
+// and the replacement CLI is still launched.
+{
+  const logs = []
+  const kills = []
+  let clock = 0
+  const table = new Map([[777, { ppid: 1, args: '/usr/bin/unrelated-daemon' }]])
+  const spawned = []
+  const fakeChild = {
+    pid: 9001,
+    once: (event, callback) => {
+      if (event === 'spawn') queueMicrotask(callback)
+    },
+    unref: () => {},
+  }
+  const rt = {
+    platform: 'darwin',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    processTable: async () => table,
+    isAlive: (pid) => pid === 777 || pid === 9001,
+    kill: (pid, signal) => kills.push([pid, signal]),
+    spawn: (command, args) => {
+      spawned.push([command, ...args])
+      return fakeChild
+    },
+    confirmMs: 0,
+    launchTries: 1,
+    launchWaitMs: 0,
+  }
+  const target = {
+    mode: 'cli',
+    hostPid: 777,
+    appPath: '/usr/local/bin/node',
+    args: ['/opt/dsh/node_modules/@deepseek-ai/dsh/lib/cli.js', 'web'],
+    execArgv: [],
+    cwd: process.cwd(),
+  }
+  const code = await restart.restartCli(target, (line) => logs.push(line), rt)
+  assert.equal(code, 0)
+  assert.deepEqual(kills, [], 'the recycled hostPid must not be signalled')
+  assert.ok(logs.includes('pid 777 no longer is DSH; skipping'))
+  assert.equal(spawned.length, 1, 'the replacement CLI is launched even when the old pid was recycled')
+  console.log('ok: restartCli skips a recycled hostPid and still launches the replacement')
+}
 
 /* -------------------------------------------------- relaunch working directory */
 
