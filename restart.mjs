@@ -424,6 +424,28 @@ export const pidAlive = (pid) => {
   }
 }
 
+/**
+ * Fast liveness probe for a desktop target's recorded pids (DR-12).
+ *
+ * A Windows desktop target records both the shell (`mainPid`) and the desktop
+ * host (`hostPid`); both share the app executable.  A process-table read there
+ * is a PowerShell + CIM round trip (hundreds of ms to seconds), while
+ * `isAlive` (`process.kill(pid, 0)`) costs no process spawn at all.  Returns
+ * `true` when every pid is gone, `false` while one is still alive, and `null`
+ * when no usable pid was recorded (callers then fall back to the process table).
+ * Both pids are required: with only one of them recorded we cannot rule out the
+ * other app process still running, so the table keeps the old semantics.
+ */
+export function recordedProcessesGone(target, isAlive = pidAlive) {
+  const mainPid = target?.mainPid
+  const hostPid = target?.hostPid
+  if (!Number.isInteger(mainPid) || mainPid <= 0) return null
+  if (!Number.isInteger(hostPid) || hostPid <= 0) return null
+  if (isAlive(mainPid)) return false
+  if (hostPid !== mainPid && isAlive(hostPid)) return false
+  return true
+}
+
 /* -------------------------------------------------------------------- stop */
 
 function signalPid(pid, signal) {
@@ -493,7 +515,10 @@ export async function stopTree(rootPid, log = () => {}, options = {}) {
     // was spawned by that very host — so `/T` kills the helper halfway through
     // the restart.  Kill the snapshot leaves one by one instead;
     // `descendantOrder` already excludes this process.
-    for (const pid of order) if (pid !== rootPid) await rt.capture('taskkill', ['/PID', String(pid), '/F'])
+    // DR-12: descendants do not depend on each other, so their taskkills run
+    // concurrently; the root (the desktop host) is still stopped last.
+    const leaves = order.filter((pid) => pid !== rootPid)
+    await Promise.all(leaves.map((pid) => rt.capture('taskkill', ['/PID', String(pid), '/F'])))
     await rt.capture('taskkill', ['/PID', String(rootPid), '/F'])
     invalidateTableCache()
     return order.length > 0 ? order : [rootPid]
@@ -634,14 +659,17 @@ export async function requestQuit(target, log, options = {}) {
     // A bare `taskkill /PID` only posts WM_CLOSE, and DSH answers a window
     // close by hiding to the tray — the app never exits.  Give it a short
     // chance to quit on its own, then force the tree down.
+    // DR-12: wait on the recorded shell/host pids via kill(pid, 0) instead of
+    // spawning PowerShell + CIM every poll; the table is only read when no
+    // complete pid pair was recorded.
+    const appGone = async () => {
+      const recorded = recordedProcessesGone(target, rt.isAlive)
+      if (recorded !== null) return recorded
+      return (await mainProcessCount(target, rt)) === 0
+    }
     log(`asking ${target.mainPid} to close politely`)
     await rt.capture('taskkill', ['/PID', String(target.mainPid)])
-    const exited = await waitFor(
-      async () => (await mainProcessCount(target, rt)) === 0,
-      rt.quitGraceMs,
-      250,
-      rt,
-    )
+    const exited = await waitFor(appGone, rt.quitGraceMs, 250, rt)
     if (exited) {
       log('main process exited after the close request')
       return
@@ -655,6 +683,8 @@ export async function requestQuit(target, log, options = {}) {
     // recovery dialog ("应用无法启动或已意外停止"), so killing the host first
     // makes that dialog flash up on every plugin restart.  Once the shell is
     // gone there is no supervisor left to report the host exit.
+    // The polite wait did not touch the table (DR-12), so force a fresh snapshot.
+    invalidateTableCache()
     const table = await rt.processTable()
     const hostPid = Number.isInteger(target.hostPid) && target.hostPid > 0 ? target.hostPid : undefined
     const shells = table === null ? [] : findMainProcesses(target, table, rt.platform)
@@ -663,20 +693,22 @@ export async function requestQuit(target, log, options = {}) {
       // shell pid recorded when the plugin loaded.
       shells.push(target.mainPid)
     }
+    const shellStops = []
     for (const pid of shells) {
       // The host child shares the shell's executable path; it is stopped by
       // stopTree right after the shell, not here (keeps the order explicit).
       if (pid === hostPid) continue
       log(`stopping desktop shell process ${pid} before its host`)
-      await rt.capture('taskkill', ['/PID', String(pid), '/F'])
+      shellStops.push(rt.capture('taskkill', ['/PID', String(pid), '/F']))
     }
+    await Promise.all(shellStops)
     if (hostPid !== undefined) {
       await stopTree(hostPid, log, {
         ...rt,
         verify: (row) => matchesDshIdentity(target, row, rt.platform),
       })
     }
-    await waitFor(async () => (await mainProcessCount(target, rt)) === 0, 8_000, 250, rt)
+    await waitFor(appGone, 8_000, 250, rt)
     return
   }
   log(`unsupported platform ${rt.platform}: not sending a quit request`)
@@ -796,7 +828,15 @@ export async function restartDesktop(target, log, options = {}) {
 
   await requestQuit(target, log, rt)
   const exited = await waitFor(
-    async () => mainExited(await mainProcessCount(target, rt), recordedMainAlive(target, rt.isAlive)),
+    async () => {
+      if (rt.platform === 'win32') {
+        // DR-12: both recorded desktop pids dead is positive proof the app
+        // exited; no PowerShell + CIM round trip is needed while waiting.
+        const recorded = recordedProcessesGone(target, rt.isAlive)
+        if (recorded !== null) return recorded
+      }
+      return mainExited(await mainProcessCount(target, rt), recordedMainAlive(target, rt.isAlive))
+    },
     rt.quitWaitMs,
     500,
     rt,
