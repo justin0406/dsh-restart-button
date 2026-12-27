@@ -73,3 +73,7 @@
 写操作只接受 POST；请求体上限 16 KiB 且必须在 10 秒内送达。此外 `POST /restart` 必须回传
 `GET /status` 下发的 `token`——这补上了最后一种情况：既不发送 `Origin` 也不发送 `Sec-Fetch-Site`
 的浏览器（Safari 16.4 之前）里，跨站表单 POST 会被当成同源请求。局域网/手机浏览器访问会被 403 拒绝。
+
+仅在宿主未传已放行 Peer（如 DSH 0.2）时使用的回退信任请求，按 DSH 0.3 的
+`ConnectionTrustRequest` 形状构造（`headers`、`method`、`url`、`transport`、`signal`、`socket`）；
+针对 DSH 0.4 的契约复核仍待进行。

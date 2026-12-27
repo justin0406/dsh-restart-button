@@ -163,6 +163,10 @@ are capped at 16 KiB and must arrive within 10 s. On top of that, `POST /restart
 `Origin` nor `Sec-Fetch-Site` (Safari before 16.4), where a cross-site form post would otherwise look
 like a same-origin request. Requests from the LAN or a phone browser get 403.
 
+The fallback trust request (used only when a host passes no admitted peer, e.g. DSH 0.2) mirrors the
+DSH 0.3 `ConnectionTrustRequest` shape (`headers`, `method`, `url`, `transport`, `signal`, `socket`);
+re-checking that contract against DSH 0.4 is still pending.
+
 ## Logs
 
 - macOS: `$TMPDIR/dsh-restart/restart-<timestamp>.log`

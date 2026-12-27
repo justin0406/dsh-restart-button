@@ -289,19 +289,46 @@ assert.equal(
   plugin.requestRejection({ admit: () => ({ peer: {} }), requestRejection: () => 401 }, { headers: {} }),
   undefined,
 )
-// `admit` receives the ConnectionTrustRequest shape: headers, method, url, socket.
+// `admit` receives the DSH 0.3 ConnectionTrustRequest shape: headers, method,
+// url, transport, signal, socket. (DSH 0.4 recheck still pending.)
 let seen
 plugin.requestRejection(
   { admit: (request) => { seen = request; return { peer: {} } } },
   { method: 'POST', url: '/api/dsh-restart/restart', headers: { host: '127.0.0.1:53556', origin }, socket: { destroyed: false } },
 )
-assert.deepEqual(seen, {
+assert.equal(seen.signal instanceof AbortSignal, true, 'signal must be an AbortSignal')
+assert.equal(seen.signal.aborted, false)
+assert.deepEqual({ ...seen, signal: undefined }, {
   headers: { host: '127.0.0.1:53556', origin },
   method: 'POST',
   url: 'http://127.0.0.1:53556/api/dsh-restart/restart',
+  transport: 'http',
+  signal: undefined,
   socket: { destroyed: false },
 })
-console.log('ok: the gate understands the DSH 0.3 connection.admit shape')
+// A malformed Host must not throw out of trustRequest; url falls back to the raw string.
+let malformedSeen
+assert.equal(
+  plugin.requestRejection(
+    { admit: (request) => { malformedSeen = request; return { peer: {} } } },
+    { method: 'GET', url: '/api/dsh-restart/status', headers: { host: 'bad host' } },
+  ),
+  undefined,
+)
+assert.equal(malformedSeen.url, '/api/dsh-restart/status')
+assert.equal(malformedSeen.transport, 'http')
+assert.equal(malformedSeen.signal instanceof AbortSignal, true)
+assert.equal(malformedSeen.signal.aborted, false)
+assert.equal(malformedSeen.socket, undefined)
+// The 0.2 fallback still receives the original request untouched.
+const rawRequest = { method: 'GET', url: '/api/dsh-restart/status', headers: { host: '127.0.0.1:53556' } }
+let oldSeen
+assert.equal(
+  plugin.requestRejection({ requestRejection: (request) => { oldSeen = request; return 401 } }, rawRequest),
+  401,
+)
+assert.equal(oldSeen, rawRequest)
+console.log('ok: the gate understands the DSH 0.3 connection.admit shape and keeps the 0.2 fallback')
 
 // The routes themselves must be fronted by an admit-shaped service too.
 let admission = { peer: { id: 'p1' } }
