@@ -187,6 +187,7 @@ modules.react = React
 
 const dictionaries = {}
 const localeSnapshot = { active: 'zh', locales: ['en', 'zh'], revision: 0 }
+let localeSubscribeCalls = 0
 const localeSubscribers = new Set()
 const locale = {
   bind: (ns) => (key) => dictionaries[ns]?.[localeSnapshot.active]?.[key] ?? key,
@@ -198,6 +199,7 @@ const locale = {
     }
   },
   subscribe: (fn) => {
+    localeSubscribeCalls += 1
     localeSubscribers.add(fn)
     return () => localeSubscribers.delete(fn)
   },
@@ -301,11 +303,28 @@ assert.match(treeText(footerInstance.tree), /重启 DSH/u)
 assert.match(buttons[0].props['aria-label'], /重启 DeepSeek Harness/u)
 console.log('ok: button renders in zh with localized label')
 
+// 1b. DR-5: the locale subscribe/getSnapshot references must stay stable across
+// renders; a fresh .bind() per render makes useSyncExternalStore re-subscribe.
+const localeCallsBefore = localeSubscribeCalls
+footerInstance = await mount(FooterAction, { wide: true })
+assert.equal(localeSubscribeCalls, localeCallsBefore + 1, 'a fresh mount subscribes to the locale once')
+await footerInstance.rerender()
+await footerInstance.rerender()
+assert.equal(
+  localeSubscribeCalls,
+  localeCallsBefore + 1,
+  're-rendering must reuse the bound locale subscribe/getSnapshot references (no re-subscription churn)',
+)
+console.log('ok: locale subscription references stay stable across renders')
+
 // 2. Click -> opens the dialog, which probes status and offers a confirm step.
 await buttons[0].props.onClick()
 await tick()
 const dialogView = await mount(Dialog, {})
 await tick()
+const dialogLocaleCalls = localeSubscribeCalls
+await dialogView.rerender()
+assert.equal(localeSubscribeCalls, dialogLocaleCalls, 'the dialog must not re-subscribe to the locale on re-render')
 assert.equal(findAll(dialogView.tree, (node) => node.type === 'button').length > 0, true, 'dialog buttons must render')
 assert.match(treeText(dialogView.tree), /重启 DeepSeek Harness/u)
 const confirmButton = findAll(dialogView.tree, (node) => node.props?.['data-dsh-restart-confirm'] === '')[0]
@@ -419,6 +438,36 @@ unsupportedCancel.props.onClick()
 unsupportedView = await mount(Dialog, {})
 assert.equal(findAll(unsupportedView.tree, (node) => node.props?.['data-dsh-restart-dialog'] === '').length, 0, 'cancel must close the dialog')
 console.log('ok: confirm disabled and explained when the host reports unsupported')
+
+// 5b. DR-1: 202 alreadyRequested (another tab or the previous click already
+// started a restart). If the host then reports restarting=false while hostPid
+// is unchanged (the helper exited quickly), the dialog must fail fast instead
+// of waiting the full 120s reload timeout.
+const reloadsBeforeAlready = reloads
+statusValue = { ...statusValue, supported: true, mode: 'desktop', hostPid: 4242, restarting: true }
+statusStatus = 200
+restartStatus = 202
+restartBody = { ok: true, value: { alreadyRequested: true, restarting: true } }
+const footerForAlready = await mount(FooterAction, { wide: true })
+const alreadyOpenButton = findAll(footerForAlready.tree, (node) => node.type === 'button')[0]
+await alreadyOpenButton.props.onClick()
+await tick()
+let alreadyView = await mount(Dialog, {})
+await tick()
+const alreadyConfirm = findAll(alreadyView.tree, (node) => node.props?.['data-dsh-restart-confirm'] === '')[0]
+assert.ok(alreadyConfirm, 'alreadyRequested case must start from the confirm step')
+await alreadyConfirm.props.onClick()
+await tick()
+alreadyView = await mount(Dialog, {})
+assert.match(treeText(alreadyView.tree), /正在等待新的进程/u, 'alreadyRequested enters the waiting phase')
+statusValue = { ...statusValue, restarting: false }
+await new Promise((resolve) => setTimeout(resolve, 1500))
+alreadyView = await mount(Dialog, {})
+const alreadyText = treeText(alreadyView.tree)
+assert.match(alreadyText, /没有更换/u, 'an already-requested restart that is over without a new host must fail fast')
+assert.doesNotMatch(alreadyText, /正在等待新的进程/u)
+assert.equal(reloads, reloadsBeforeAlready, 'no reload happens when hostPid never changed')
+console.log('ok: alreadyRequested exits fast when the host is no longer restarting')
 
 // 6. English locale.
 localeSnapshot.active = 'en'

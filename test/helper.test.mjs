@@ -182,6 +182,23 @@ try {
   assert.equal(missing.code, 1)
   assert.match(missing.stderr, /cannot read target/u)
   console.log('ok: missing target file exits 1 with a reason')
+
+  // ---- 4. malformed targets: invalid mode / args are refused before teardown -
+  const guardHost = startFakeHost()
+  fakeHosts.push(guardHost)
+  await sleep(300)
+  const badModeTarget = writeTarget(baseTarget(guardHost.pid, { mode: 'bogus' }))
+  const badMode = await runHelper(badModeTarget)
+  assert.equal(badMode.code, 1, 'an unknown mode must be refused')
+  assert.match(readLog(), /invalid target mode "bogus"; refusing to restart/u)
+  assert.equal(pidAlive(guardHost.pid), true, 'refusing an unknown mode must leave the host alone')
+  assert.equal(existsSync(badModeTarget), false, 'the malformed target file is removed')
+  const badArgsTarget = writeTarget(baseTarget(guardHost.pid, { args: 'not-an-array' }))
+  const badArgs = await runHelper(badArgsTarget)
+  assert.equal(badArgs.code, 1, 'cli mode without an args array must be refused')
+  assert.match(readLog(), /cli mode requires args array; refusing to restart/u)
+  assert.equal(pidAlive(guardHost.pid), true)
+  console.log('ok: malformed target mode/args are refused without touching any process')
 } finally {
   for (const child of fakeHosts) {
     try {

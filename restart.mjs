@@ -10,9 +10,8 @@
  *   - desktop : the DSH desktop app (Electron shell + bundled desktop host)
  *   - cli     : `dsh web ...` running under a plain Node / Electron-as-node
  */
-import { realpathSync, statSync } from 'node:fs'
+import { appendFileSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { appendFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { platform as osPlatform, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -47,6 +46,8 @@ const PROCESS_WAIT_MS = numberFromEnv('DSH_RESTART_PROCESS_WAIT_MS', 20_000)
 /** On Windows a plain window close only hides DSH to the tray; force it down after this. */
 export const QUIT_GRACE_MS = numberFromEnv('DSH_RESTART_QUIT_GRACE_MS', 8_000)
 export const POLL_MS = 120
+/** 等 osascript 投递退出 AppleEvent 的上限；卡住也不能阻塞后续「等主进程退出」计时。 */
+export const QUIT_REQUEST_TIMEOUT_MS = numberFromEnv('DSH_RESTART_OSASCRIPT_TIMEOUT_MS', 5_000)
 const WINDOW_VISIBLE_TIMEOUT_MS = 90_000
 
 /* ------------------------------------------------------------------ tables */
@@ -482,6 +483,11 @@ function onceSpawned(child) {
   })
 }
 
+/** bundle id 来自 Info.plist，理论上可含引号等字符；拼进 AppleScript 前做白名单校验。 */
+export function isSafeBundleId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9._-]+$/.test(value)
+}
+
 async function requestQuit(target, log) {
   if (IS_MAC) {
     if (!target.appId) {
@@ -491,19 +497,39 @@ async function requestQuit(target, log) {
       return
     }
     const appId = target.appId
+    if (!isSafeBundleId(appId)) {
+      log(`bundle id ${JSON.stringify(appId)} is not a plain identifier; skipping LaunchServices quit request`)
+      return
+    }
     log(`asking ${appId} to quit through LaunchServices`)
     try {
       const child = spawn('/usr/bin/osascript', ['-e', `tell application id "${appId}" to quit`], {
         stdio: 'ignore',
       })
+      // osascript 在目标 App 无响应/系统授权弹窗等待时可能永不退出；限时后 SIGKILL，
+      // 继续走后面的 QUIT_WAIT_MS 等待，最坏墙钟可控。
       await new Promise((resolve) => {
-        child.once('close', (code) => {
-          log(`quit request finished with exit code ${code ?? '?'}`)
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
           resolve()
+        }
+        const timer = setTimeout(() => {
+          log(`quit request timed out after ${QUIT_REQUEST_TIMEOUT_MS / 1000}s; killing osascript`)
+          try {
+            child.kill('SIGKILL')
+          } catch {}
+          finish()
+        }, QUIT_REQUEST_TIMEOUT_MS)
+        child.once('close', (code) => {
+          if (!settled) log(`quit request finished with exit code ${code ?? '?'}`)
+          finish()
         })
         child.once('error', (error) => {
-          log(`quit request failed: ${error?.message ?? error}`)
-          resolve()
+          if (!settled) log(`quit request failed: ${error?.message ?? error}`)
+          finish()
         })
       })
     } catch (error) {
@@ -871,6 +897,23 @@ export async function runHelper(targetPath) {
     return 1
   }
   const log = createLogger(target.logPath)
+  // 目标文件由宿主写入，但畸形目标（未知 mode / hostPid 非整数）必须显式拒绝，
+  // 不能静默落进 restartDesktop 里做危险动作。
+  if (target.mode !== 'desktop' && target.mode !== 'cli') {
+    log(`invalid target mode ${JSON.stringify(target.mode)}; refusing to restart`)
+    try { rmSync(targetPath, { force: true }) } catch {}
+    return 1
+  }
+  if (!Number.isInteger(target.hostPid)) {
+    log(`invalid target hostPid ${JSON.stringify(target.hostPid)}; refusing to restart`)
+    try { rmSync(targetPath, { force: true }) } catch {}
+    return 1
+  }
+  if (target.mode === 'cli' && !Array.isArray(target.args)) {
+    log('invalid target: cli mode requires args array; refusing to restart')
+    try { rmSync(targetPath, { force: true }) } catch {}
+    return 1
+  }
   try {
     log(
       `helper start pid=${process.pid} mode=${target.mode} platform=${PLATFORM} ` +
