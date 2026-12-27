@@ -4,6 +4,14 @@
 
 [dsh-restart-button](https://github.com/justin0406/dsh-restart-button) 的全部版本变更。
 
+### 2.4.4
+
+- **连接信任回退请求形状对齐**：按宿主契约对齐回退路径的 `ConnectionTrustRequest` 字段，并补契约测试（DR-11）。
+- **重启桥接加固**：完善 `readJsonBody` 错误分类与读取超时，请求流错误不再误报为 bad-token，并发重启请求只放行一个，路由显式声明 `auth: 'required'`。
+- **进程终止与拉起更安全**：发信号前核验进程身份，避免误杀复用的 PID；`attemptLaunch` 去重；进程表不可读时拒绝拉起。
+- **Windows 退出性能**：等待退出期间改用已记录 PID 的存活快路径（`kill 0`），不再反复全表 PowerShell+CIM 查询；后代 `taskkill` 并发执行。
+- **守卫与助手可靠性**：守卫首轮短 tick + 封顶退避、重启中 `alreadyRequested` 快速返回、`osascript` 超时保护、`Info.plist` 查询记忆化。
+
 ### 2.4.3
 
 - **以宿主 WebServer 的放行结果为准**：0.3 会自己鉴权每条 WebServer 路由（路由默认

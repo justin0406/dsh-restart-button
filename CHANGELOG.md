@@ -4,6 +4,14 @@
 
 All notable changes to [dsh-restart-button](https://github.com/justin0406/dsh-restart-button).
 
+### 2.4.4
+
+- **Connection trust fallback shape**: align the fallback `ConnectionTrustRequest` fields with the host contract and add contract tests (DR-11).
+- **Restart bridge hardening**: improve `readJsonBody` error classification and body timeout, handle request stream errors without misreporting them as bad tokens, serialize concurrent restart requests cleanly, and register routes with explicit `auth: 'required'`.
+- **Safer process termination and relaunch**: verify process identity before sending signals so recycled PIDs are never killed, deduplicate launch attempts, and refuse to relaunch when the process table is unreadable.
+- **Windows quit performance**: use the recorded PID liveness fast path (`kill 0`) during quit waits instead of repeated full-table PowerShell/CIM queries, and run descendant `taskkill`s concurrently.
+- **Guard and helper reliability**: short initial guard tick with capped backoff, fast `alreadyRequested` response when a restart is already underway, `osascript` timeout, and memoized `Info.plist` lookups.
+
 ### 2.4.3
 
 - **The webserver's own admission is the gate**: 0.3 authorizes every WebServer route itself (routes
