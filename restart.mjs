@@ -17,8 +17,6 @@ import { platform as osPlatform, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const PLATFORM = osPlatform()
-const IS_WINDOWS = PLATFORM === 'win32'
-const IS_MAC = PLATFORM === 'darwin'
 /** Platforms this helper can drive; the host half refuses everything else. */
 const SUPPORTED_PLATFORMS = new Set(['darwin', 'win32'])
 
@@ -334,6 +332,50 @@ export function findAppProcesses(target, table, platform = PLATFORM) {
   return found.sort((a, b) => a - b)
 }
 
+/**
+ * Is this process-table row still the DSH entry recorded at restart time?
+ *
+ * A recorded pid can be recycled by the OS between the click and the helper
+ * acting on it; signalling an unrelated process is never acceptable.  POSIX
+ * compares the command line against the recorded binary / package entry;
+ * Windows compares the executable path (the host child shares the shell's
+ * executable, as does a CLI carrier running under Electron-as-node).
+ */
+export function matchesDshIdentity(target, row, platform = PLATFORM) {
+  if (row === undefined || row === null) return false
+  if (platform === 'win32') {
+    const executable = normalizePath(row.executable ?? '').toLowerCase()
+    const appPath = normalizePath(target?.appPath ?? '').toLowerCase()
+    const mainBinary = normalizePath(target?.mainBinary ?? '').toLowerCase()
+    if (executable === '') return false
+    if (appPath !== '' && executable === appPath) return true
+    return mainBinary !== '' && executable === mainBinary
+  }
+  const args = normalizePath(row.args ?? '')
+  if (args === '') return false
+  const mainBinary = normalizePath(target?.mainBinary ?? '')
+  if (mainBinary !== '' && (args === mainBinary || args.startsWith(`${mainBinary} `))) return true
+  const appPath = normalizePath(target?.appPath ?? '')
+  if (appPath !== '' && (args === appPath || args.startsWith(`${appPath} `))) {
+    // A plain `node`/`electron` binary is a shared runtime: any script would
+    // match its argv[0], so CLI carriers must be identified below instead.
+    const base = (appPath.split('/').pop() ?? '').toLowerCase()
+    if (base !== 'node' && base !== 'electron' && base !== 'node.exe' && base !== 'electron.exe') return true
+  }
+  // CLI carriers recorded with an explicit script/path entry (argv.slice(1)):
+  // the running command line must contain that same path-like entry.
+  if (Array.isArray(target?.args)) {
+    for (const entry of target.args) {
+      if (typeof entry !== 'string' || entry === '' || entry.startsWith('-')) continue
+      if (!/[\\/]/.test(entry)) continue
+      if (args.includes(normalizePath(entry))) return true
+    }
+  }
+  // CLI carrier: `node .../node_modules/@deepseek-ai/dsh/lib/cli.js web`,
+  // or the desktop host entry `@deepseek-ai/dsh-desktop-host/lib/index.js`.
+  return /@deepseek-ai[\\/]dsh(?:[\\/]|-|$)/.test(args)
+}
+
 /* ------------------------------------------------------------------ helpers */
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)))
@@ -354,20 +396,20 @@ export function createLogger(logPath) {
   return write
 }
 
-async function waitFor(predicate, timeoutMs, intervalMs = POLL_MS) {
-  const deadline = Date.now() + timeoutMs
+async function waitFor(predicate, timeoutMs, intervalMs = POLL_MS, rt = createRuntime()) {
+  const deadline = rt.now() + timeoutMs
   for (;;) {
     if (await predicate()) return true
-    if (Date.now() >= deadline) return false
-    await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())))
+    if (rt.now() >= deadline) return false
+    await rt.sleep(Math.min(intervalMs, Math.max(0, deadline - rt.now())))
   }
 }
 
-async function confirmAlive(predicate, durationMs, intervalMs = 250) {
-  const deadline = Date.now() + durationMs
-  while (Date.now() < deadline) {
+async function confirmAlive(predicate, durationMs, intervalMs = 250, rt = createRuntime()) {
+  const deadline = rt.now() + durationMs
+  while (rt.now() < deadline) {
     if (!(await predicate())) return false
-    await sleep(intervalMs)
+    await rt.sleep(intervalMs)
   }
   return predicate()
 }
@@ -393,84 +435,130 @@ function signalPid(pid, signal) {
   }
 }
 
+/**
+ * Dependency bag for the helper flow (DR-6).  Everything that touches the OS
+ * or the clock goes through here so tests can drive the Windows / macOS paths
+ * on any host with fake tables, captures and a virtual clock.  Callers may
+ * pass the real module-level values, a subset of overrides, or an existing
+ * runtime (which is copied as-is).
+ */
+function createRuntime(overrides = {}) {
+  const platform = overrides.platform ?? PLATFORM
+  const capture = overrides.capture ?? runCapture
+  return {
+    platform,
+    capture,
+    now: overrides.now ?? Date.now,
+    sleep: overrides.sleep ?? sleep,
+    spawn: overrides.spawn ?? spawn,
+    kill: overrides.kill ?? ((pid, signal) => signalPid(pid, signal)),
+    isAlive: overrides.isAlive ?? pidAlive,
+    env: overrides.env ?? process.env,
+    processTable: overrides.processTable ?? (() => processTable(platform, capture)),
+    ensureVisible: overrides.ensureVisible,
+    quitWaitMs: overrides.quitWaitMs ?? QUIT_WAIT_MS,
+    settleMs: overrides.settleMs ?? SETTLE_MS,
+    pauseMs: overrides.pauseMs ?? PAUSE_MS,
+    confirmMs: overrides.confirmMs ?? CONFIRM_MS,
+    launchWaitMs: overrides.launchWaitMs ?? LAUNCH_WAIT_MS,
+    launchTries: overrides.launchTries ?? LAUNCH_TRIES,
+    quitGraceMs: overrides.quitGraceMs ?? QUIT_GRACE_MS,
+    quitRequestTimeoutMs: overrides.quitRequestTimeoutMs ?? QUIT_REQUEST_TIMEOUT_MS,
+    processWaitMs: overrides.processWaitMs ?? PROCESS_WAIT_MS,
+    pollMs: overrides.pollMs ?? POLL_MS,
+    windowVisibleTimeoutMs: overrides.windowVisibleTimeoutMs ?? WINDOW_VISIBLE_TIMEOUT_MS,
+  }
+}
+
 /** Stop a process tree, leaves first.  Returns the pids that were signalled. */
-export async function stopTree(rootPid, log = () => {}, { signal = 'SIGTERM', graceMs = 4_000 } = {}) {
-  const first = await processTable()
+export async function stopTree(rootPid, log = () => {}, options = {}) {
+  const { signal = 'SIGTERM', graceMs = 4_000, verify } = options
+  const rt = createRuntime(options)
+  const first = await rt.processTable()
+  // DR-3: never signal a recorded pid unless the process table proves it is
+  // still the DSH entry we recorded (pids can be recycled).  An unreadable
+  // table stays "unknown" and keeps the legacy root-only fallback below.
+  if (verify !== undefined && first !== null && !verify(first.get(rootPid))) {
+    log(`pid ${rootPid} no longer is DSH; skipping`)
+    return []
+  }
   // An unreadable table means we cannot enumerate descendants; fall back to
   // signalling the root itself rather than declaring the tree already gone.
   const order = first === null ? [] : descendantOrder(first, rootPid)
-  if (order.length === 0 && !pidAlive(rootPid)) return []
+  if (order.length === 0 && !rt.isAlive(rootPid)) return []
   if (first === null) log(`process table unavailable; stopping ${rootPid} without its descendants`)
   log(`stopping process tree of ${rootPid} (${order.length} descendant(s))`)
-  if (IS_WINDOWS) {
+  if (rt.platform === 'win32') {
     // `taskkill /T` terminates every descendant of the root, and this helper
     // was spawned by that very host — so `/T` kills the helper halfway through
     // the restart.  Kill the snapshot leaves one by one instead;
     // `descendantOrder` already excludes this process.
-    for (const pid of order) await runCapture('taskkill', ['/PID', String(pid), '/F'])
-    await runCapture('taskkill', ['/PID', String(rootPid), '/F'])
+    for (const pid of order) if (pid !== rootPid) await rt.capture('taskkill', ['/PID', String(pid), '/F'])
+    await rt.capture('taskkill', ['/PID', String(rootPid), '/F'])
     invalidateTableCache()
     return order.length > 0 ? order : [rootPid]
   }
-  for (const pid of order) signalPid(pid, signal)
-  signalPid(rootPid, signal)
-  const quiet = await waitFor(async () => !(await pidAlive(rootPid)) && (await appTableQuiet(order)), graceMs)
+  for (const pid of order) if (pid !== rootPid) rt.kill(pid, signal)
+  rt.kill(rootPid, signal)
+  const quiet = await waitFor(async () => !rt.isAlive(rootPid) && appTableQuiet(order, rt.isAlive), graceMs, POLL_MS, rt)
   if (!quiet) {
-    const second = await processTable()
+    const second = await rt.processTable()
     const sweepSet = new Set(second === null ? [] : descendantOrder(second, rootPid))
-    for (const pid of order) if (pidAlive(pid)) sweepSet.add(pid)
+    for (const pid of order) if (rt.isAlive(pid)) sweepSet.add(pid)
     const sweep = [...sweepSet]
     log(`process tree of ${rootPid} ignored ${signal}; killing ${sweep.length} process(es)`)
-    for (const pid of sweep) signalPid(pid, 'SIGKILL')
-    signalPid(rootPid, 'SIGKILL')
+    for (const pid of sweep) if (pid !== rootPid) rt.kill(pid, 'SIGKILL')
+    rt.kill(rootPid, 'SIGKILL')
   }
   return order
 }
 
-async function appTableQuiet(pids) {
+function appTableQuiet(pids, isAlive = pidAlive) {
   if (pids.length === 0) return true
-  for (const pid of pids) if (pidAlive(pid)) return false
+  for (const pid of pids) if (isAlive(pid)) return false
   return true
 }
 
 /* ------------------------------------------------------------------ launch */
 
-async function launchDesktop(target, log) {
-  if (IS_MAC) {
-    const openBinary = process.env.DSH_RESTART_OPEN_BIN || '/usr/bin/open'
+async function launchDesktop(target, log, options = {}) {
+  const rt = createRuntime(options)
+  if (rt.platform === 'darwin') {
+    const openBinary = rt.env.DSH_RESTART_OPEN_BIN || '/usr/bin/open'
     log(`launching ${target.appPath} through ${openBinary} with a clean environment`)
-    const child = spawn(openBinary, ['-a', target.appPath], {
+    const child = rt.spawn(openBinary, ['-a', target.appPath], {
       detached: true,
       stdio: 'ignore',
-      env: cleanLaunchEnvironment(),
+      env: cleanLaunchEnvironment(rt.env),
     })
     await onceSpawned(child)
     child.unref()
     return
   }
-  if (!IS_WINDOWS) {
-    log(`unsupported platform ${PLATFORM}: not launching ${target.appPath}`)
+  if (rt.platform !== 'win32') {
+    log(`unsupported platform ${rt.platform}: not launching ${target.appPath}`)
     return
   }
   log(`launching ${target.appPath} directly with a clean environment`)
-  const child = spawn(target.appPath, [], {
+  const child = rt.spawn(target.appPath, [], {
     detached: true,
     stdio: 'ignore',
     cwd: target.cwd ?? undefined,
-    env: relaunchEnvironment('desktop'),
+    env: relaunchEnvironment('desktop', rt.env),
     windowsHide: false,
   })
   await onceSpawned(child)
   child.unref()
 }
 
-async function launchByBundleId(target, log) {
-  const openBinary = process.env.DSH_RESTART_OPEN_BIN || '/usr/bin/open'
+async function launchByBundleId(target, log, options = {}) {
+  const rt = createRuntime(options)
+  const openBinary = rt.env.DSH_RESTART_OPEN_BIN || '/usr/bin/open'
   log(`launching bundle ${target.appId} through ${openBinary}`)
-  const child = spawn(openBinary, ['-b', target.appId], {
+  const child = rt.spawn(openBinary, ['-b', target.appId], {
     detached: true,
     stdio: 'ignore',
-    env: cleanLaunchEnvironment(),
+    env: cleanLaunchEnvironment(rt.env),
   })
   await onceSpawned(child)
   child.unref()
@@ -488,8 +576,9 @@ export function isSafeBundleId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9._-]+$/.test(value)
 }
 
-async function requestQuit(target, log) {
-  if (IS_MAC) {
+export async function requestQuit(target, log, options = {}) {
+  const rt = createRuntime(options)
+  if (rt.platform === 'darwin') {
     if (!target.appId) {
       // bundle id 只由 host 侧写入 target.json（那里有默认值兜底）；
       // 这里不再维护第二份默认值，避免将来 bundle id 变更时两处漂移。
@@ -503,7 +592,7 @@ async function requestQuit(target, log) {
     }
     log(`asking ${appId} to quit through LaunchServices`)
     try {
-      const child = spawn('/usr/bin/osascript', ['-e', `tell application id "${appId}" to quit`], {
+      const child = rt.spawn('/usr/bin/osascript', ['-e', `tell application id "${appId}" to quit`], {
         stdio: 'ignore',
       })
       // osascript 在目标 App 无响应/系统授权弹窗等待时可能永不退出；限时后 SIGKILL，
@@ -517,12 +606,12 @@ async function requestQuit(target, log) {
           resolve()
         }
         const timer = setTimeout(() => {
-          log(`quit request timed out after ${QUIT_REQUEST_TIMEOUT_MS / 1000}s; killing osascript`)
+          log(`quit request timed out after ${rt.quitRequestTimeoutMs / 1000}s; killing osascript`)
           try {
             child.kill('SIGKILL')
           } catch {}
           finish()
-        }, QUIT_REQUEST_TIMEOUT_MS)
+        }, rt.quitRequestTimeoutMs)
         child.once('close', (code) => {
           if (!settled) log(`quit request finished with exit code ${code ?? '?'}`)
           finish()
@@ -537,7 +626,7 @@ async function requestQuit(target, log) {
     }
     return
   }
-  if (IS_WINDOWS) {
+  if (rt.platform === 'win32') {
     if (!Number.isInteger(target.mainPid) || target.mainPid <= 0) {
       log('no main process recorded; nothing to close politely')
       return
@@ -546,14 +635,19 @@ async function requestQuit(target, log) {
     // close by hiding to the tray — the app never exits.  Give it a short
     // chance to quit on its own, then force the tree down.
     log(`asking ${target.mainPid} to close politely`)
-    await runCapture('taskkill', ['/PID', String(target.mainPid)])
-    const exited = await waitFor(async () => (await mainProcessCount(target)) === 0, QUIT_GRACE_MS, 250)
+    await rt.capture('taskkill', ['/PID', String(target.mainPid)])
+    const exited = await waitFor(
+      async () => (await mainProcessCount(target, rt)) === 0,
+      rt.quitGraceMs,
+      250,
+      rt,
+    )
     if (exited) {
       log('main process exited after the close request')
       return
     }
     log(
-      `main process ignored the close request after ${Math.round(QUIT_GRACE_MS / 1000)}s ` +
+      `main process ignored the close request after ${Math.round(rt.quitGraceMs / 1000)}s ` +
         '(DSH hides to the tray instead of quitting); forcing it down',
     )
     // Take the desktop shell down before its host.  The shell supervises the
@@ -561,28 +655,38 @@ async function requestQuit(target, log) {
     // recovery dialog ("应用无法启动或已意外停止"), so killing the host first
     // makes that dialog flash up on every plugin restart.  Once the shell is
     // gone there is no supervisor left to report the host exit.
-    const table = await processTable()
-    const shells = table === null ? [] : findMainProcesses(target, table)
-    if (table === null && Number.isInteger(target.mainPid) && pidAlive(target.mainPid)) {
+    const table = await rt.processTable()
+    const hostPid = Number.isInteger(target.hostPid) && target.hostPid > 0 ? target.hostPid : undefined
+    const shells = table === null ? [] : findMainProcesses(target, table, rt.platform)
+    if (table === null && Number.isInteger(target.mainPid) && rt.isAlive(target.mainPid)) {
       // An unreadable table cannot tell us which pids to stop; fall back to the
       // shell pid recorded when the plugin loaded.
       shells.push(target.mainPid)
     }
     for (const pid of shells) {
+      // The host child shares the shell's executable path; it is stopped by
+      // stopTree right after the shell, not here (keeps the order explicit).
+      if (pid === hostPid) continue
       log(`stopping desktop shell process ${pid} before its host`)
-      await runCapture('taskkill', ['/PID', String(pid), '/F'])
+      await rt.capture('taskkill', ['/PID', String(pid), '/F'])
     }
-    if (Number.isInteger(target.hostPid) && target.hostPid > 0) await stopTree(target.hostPid, log)
-    await waitFor(async () => (await mainProcessCount(target)) === 0, 8_000, 250)
+    if (hostPid !== undefined) {
+      await stopTree(hostPid, log, {
+        ...rt,
+        verify: (row) => matchesDshIdentity(target, row, rt.platform),
+      })
+    }
+    await waitFor(async () => (await mainProcessCount(target, rt)) === 0, 8_000, 250, rt)
     return
   }
-  log(`unsupported platform ${PLATFORM}: not sending a quit request`)
+  log(`unsupported platform ${rt.platform}: not sending a quit request`)
 }
 
 /** Live main processes of the app, or `null` when the process table is unreadable. */
-async function mainProcessCount(target) {
-  const table = await processTable()
-  return table === null ? null : findMainProcesses(target, table).length
+async function mainProcessCount(target, options = {}) {
+  const rt = createRuntime(options)
+  const table = await rt.processTable()
+  return table === null ? null : findMainProcesses(target, table, rt.platform).length
 }
 
 /**
@@ -604,21 +708,78 @@ export function mainExited(count, alive) {
 }
 
 /** Liveness of the recorded main pid, or `undefined` when none was recorded. */
-export function recordedMainAlive(target) {
+export function recordedMainAlive(target, isAlive = pidAlive) {
   if (!Number.isInteger(target?.mainPid) || target.mainPid <= 0) return undefined
-  return pidAlive(target.mainPid)
+  return isAlive(target.mainPid)
 }
 
-async function launchServicesRegistered(target) {
-  if (!IS_MAC || target.appId === undefined || target.appId === null) return false
-  const text = await runCapture('/usr/bin/lsappinfo', ['find', `bundleID=${target.appId}`])
+async function launchServicesRegistered(target, options = {}) {
+  const rt = createRuntime(options)
+  if (rt.platform !== 'darwin' || target.appId === undefined || target.appId === null) return false
+  const text = await rt.capture('/usr/bin/lsappinfo', ['find', `bundleID=${target.appId}`])
   if (text === undefined) return false
   return /ASN:/.test(text)
 }
 
 /* ----------------------------------------------------------------- restart */
 
-async function restartDesktop(target, log) {
+/**
+ * One launch loop shared by the main desktop launch (LAUNCH_TRIES) and the
+ * macOS bundle-id fallback (2 tries).  Returns an outcome instead of a bare
+ * exit code so the caller can decide whether to fall back or stop.
+ */
+export async function attemptLaunch({
+  target,
+  log,
+  rt: runtime = {},
+  times,
+  launcher,
+  name = '',
+  notAppearedLog,
+  diedLog,
+  successLog,
+  focusOnSuccess = false,
+  retryDelayMs = null,
+}) {
+  const rt = createRuntime(runtime)
+  let attempts = 0
+  for (let attempt = 1; attempt <= times; attempt += 1) {
+    attempts = attempt
+    // The "is an instance already up" check must not read a snapshot from
+    // before the previous attempt died; a stale hit would skip the launch.
+    invalidateTableCache()
+    const before = await mainProcessCount(target, rt)
+    if (before === null) {
+      log('cannot check for a running instance: process table unreadable; not launching')
+      return { outcome: 'unreadable', attempts }
+    }
+    if (before > 0) {
+      log('a live DSH instance already exists; nothing to launch')
+      return { outcome: 'already-running', attempts }
+    }
+    log(`${name}launch attempt ${attempt}/${times}`)
+    try {
+      await launcher()
+    } catch (error) {
+      log(`${name}launch attempt ${attempt} failed to start: ${error?.message ?? error}`)
+    }
+    const appeared = await waitFor(async () => (await mainProcessCount(target, rt)) > 0, rt.launchWaitMs, 250, rt)
+    if (!appeared) {
+      log(notAppearedLog(attempt))
+    } else if (await confirmAlive(async () => (await mainProcessCount(target, rt)) > 0, rt.confirmMs, 250, rt)) {
+      log(successLog(attempt))
+      if (focusOnSuccess) await focusRestoredWindow(target, log, rt)
+      return { outcome: 'launched', attempts }
+    } else {
+      log(diedLog(attempt))
+    }
+    if (retryDelayMs !== null && attempt < times) await rt.sleep(Math.min(retryDelayMs, 600 * attempt))
+  }
+  return { outcome: 'failed', attempts }
+}
+
+export async function restartDesktop(target, log, options = {}) {
+  const rt = createRuntime(options)
   // Both predicates count processes; `null` means the table was unreadable.
   // The three comparisons are deliberately different:
   //   - "does an instance already exist"  -> `!== 0`, so an unknown table makes
@@ -629,117 +790,102 @@ async function restartDesktop(target, log) {
   //     the recorded main pid when the table is unreadable, so a restart the
   //     helper itself initiated still completes on such machines.
   const appCount = async () => {
-    const table = await processTable()
-    return table === null ? null : findAppProcesses(target, table).length
+    const table = await rt.processTable()
+    return table === null ? null : findAppProcesses(target, table, rt.platform).length
   }
 
-  await requestQuit(target, log)
+  await requestQuit(target, log, rt)
   const exited = await waitFor(
-    async () => mainExited(await mainProcessCount(target), recordedMainAlive(target)),
-    QUIT_WAIT_MS,
+    async () => mainExited(await mainProcessCount(target, rt), recordedMainAlive(target, rt.isAlive)),
+    rt.quitWaitMs,
     500,
+    rt,
   )
   if (!exited) {
     log(
-      `main process is still alive ${Math.round(QUIT_WAIT_MS / 1000)}s after the quit request ` +
+      `main process is still alive ${Math.round(rt.quitWaitMs / 1000)}s after the quit request ` +
         '(quit confirmation cancelled?); leaving the app alone',
     )
     return 0
   }
   log('main process exited')
 
-  let settled = await waitFor(async () => (await appCount()) === 0, SETTLE_MS, 250)
-  if (IS_MAC) {
-    const unregistered = await waitFor(async () => !(await launchServicesRegistered(target)), SETTLE_MS, 250)
+  let settled = await waitFor(async () => (await appCount()) === 0, rt.settleMs, 250, rt)
+  if (rt.platform === 'darwin') {
+    const unregistered = await waitFor(
+      async () => !(await launchServicesRegistered(target, rt)),
+      rt.settleMs,
+      250,
+      rt,
+    )
     settled = settled && unregistered
   }
   if (!settled) {
-    const table = await processTable()
+    const table = await rt.processTable()
     // Distinguish "still has processes" from "cannot tell": an unreadable
     // table used to log "app still has processes", which points whoever reads
     // the log at the wrong problem.
     const reason =
       table === null
         ? 'cannot confirm the app is down: the process table is unreadable'
-        : findAppProcesses(target, table).length > 0
-          ? `app still has processes after ${Math.round(SETTLE_MS / 1000)}s`
+        : findAppProcesses(target, table, rt.platform).length > 0
+          ? `app still has processes after ${Math.round(rt.settleMs / 1000)}s`
           : 'the app is not confirmed down yet'
     log(`${reason}; sweeping what is left`)
-    const leftovers = table === null ? [] : findAppProcesses(target, table)
+    const leftovers = table === null ? [] : findAppProcesses(target, table, rt.platform)
     if (leftovers.length > 0) {
       const hostPid = target.hostPid
-      if (Number.isInteger(hostPid) && pidAlive(hostPid)) await stopTree(hostPid, log)
-      for (const pid of leftovers) if (pidAlive(pid)) signalPid(pid, 'SIGKILL')
-      await waitFor(async () => (await appCount()) === 0, 4_000, 250)
+      if (Number.isInteger(hostPid) && rt.isAlive(hostPid)) {
+        await stopTree(hostPid, log, {
+          ...rt,
+          verify: (row) => matchesDshIdentity(target, row, rt.platform),
+        })
+      }
+      for (const pid of leftovers) if (rt.isAlive(pid)) rt.kill(pid, 'SIGKILL')
+      await waitFor(async () => (await appCount()) === 0, 4_000, 250, rt)
     }
   }
-  log('app torn down')
+  // 只有拿到「已退干净」的证据才写 torn down；进程表不可读/未知时不误导排障。
+  if (settled) log('app torn down')
 
-  if (PAUSE_MS > 0) {
-    log(`pausing ${Math.round(PAUSE_MS / 1000)}s before the first launch`)
-    await sleep(PAUSE_MS)
+  if (rt.pauseMs > 0) {
+    log(`pausing ${Math.round(rt.pauseMs / 1000)}s before the first launch`)
+    await rt.sleep(rt.pauseMs)
   }
 
-  let attempts = 0
-  for (let attempt = 1; attempt <= LAUNCH_TRIES; attempt += 1) {
-    attempts = attempt
-    // The "is an instance already up" check must not read a snapshot from
-    // before the previous attempt died; a stale hit would skip the launch.
-    invalidateTableCache()
-    const before = await mainProcessCount(target)
-    if (before === null) {
-      log('cannot check for a running instance: process table unreadable; not launching')
-      return 1
-    }
-    if (before > 0) {
-      log('a live DSH instance already exists; nothing to launch')
-      return 0
-    }
-    log(`launch attempt ${attempt}/${LAUNCH_TRIES}`)
-    try {
-      await launchDesktop(target, log)
-    } catch (error) {
-      log(`launch attempt ${attempt} failed to start: ${error?.message ?? error}`)
-    }
-    const appeared = await waitFor(async () => (await mainProcessCount(target)) > 0, LAUNCH_WAIT_MS, 250)
-    if (!appeared) {
-      log(`no live instance ${Math.round(LAUNCH_WAIT_MS / 1000)}s after attempt ${attempt}`)
-    } else if (await confirmAlive(async () => (await mainProcessCount(target)) > 0, CONFIRM_MS)) {
-      log(`relaunched ${target.appPath} (attempt ${attempt})`)
-      await focusRestoredWindow(target, log)
-      return 0
-    } else {
-      log(`instance came up and exited again (attempt ${attempt})`)
-    }
-    if (attempt < LAUNCH_TRIES) await sleep(Math.min(3_000, 600 * attempt))
-  }
+  const main = await attemptLaunch({
+    target,
+    log,
+    rt,
+    times: rt.launchTries,
+    launcher: () => launchDesktop(target, log, rt),
+    name: '',
+    notAppearedLog: (attempt) =>
+      `no live instance ${Math.round(rt.launchWaitMs / 1000)}s after attempt ${attempt}`,
+    diedLog: (attempt) => `instance came up and exited again (attempt ${attempt})`,
+    successLog: (attempt) => `relaunched ${target.appPath} (attempt ${attempt})`,
+    focusOnSuccess: true,
+    retryDelayMs: 3_000,
+  })
+  const attempts = main.attempts
+  if (main.outcome === 'launched' || main.outcome === 'already-running') return 0
+  if (main.outcome === 'unreadable') return 1
 
-  if (IS_MAC && target.appId !== undefined && target.appId !== null) {
+  if (rt.platform === 'darwin' && target.appId !== undefined && target.appId !== null) {
     log('falling back to the bundle identifier')
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      invalidateTableCache()
-      const beforeBundle = await mainProcessCount(target)
-      if (beforeBundle === null) {
-        log('cannot check for a running instance: process table unreadable; not launching')
-        return 1
-      }
-      if (beforeBundle > 0) {
-        log('a live DSH instance already exists; nothing to launch')
-        return 0
-      }
-      log(`bundle-id launch attempt ${attempt}/2`)
-      try {
-        await launchByBundleId(target, log)
-      } catch (error) {
-        log(`bundle-id launch attempt ${attempt} failed to start: ${error?.message ?? error}`)
-      }
-      const appeared = await waitFor(async () => (await mainProcessCount(target)) > 0, LAUNCH_WAIT_MS, 250)
-      if (appeared && (await confirmAlive(async () => (await mainProcessCount(target)) > 0, CONFIRM_MS))) {
-        log(`relaunched ${target.appId} (bundle-id attempt ${attempt})`)
-        return 0
-      }
-      log(`no stable instance after bundle-id attempt ${attempt}`)
-    }
+    const fallback = await attemptLaunch({
+      target,
+      log,
+      rt,
+      times: 2,
+      launcher: () => launchByBundleId(target, log, rt),
+      name: 'bundle-id ',
+      notAppearedLog: (attempt) => `no stable instance after bundle-id attempt ${attempt}`,
+      diedLog: (attempt) => `no stable instance after bundle-id attempt ${attempt}`,
+      successLog: (attempt) => `relaunched ${target.appId} (bundle-id attempt ${attempt})`,
+    })
+    if (fallback.outcome === 'launched' || fallback.outcome === 'already-running') return 0
+    if (fallback.outcome === 'unreadable') return 1
   }
 
   log(
@@ -777,38 +923,50 @@ export function cliSpawnArgs(target) {
   return [...flags, ...args]
 }
 
-async function restartCli(target, log) {
+export async function restartCli(target, log, options = {}) {
+  const rt = createRuntime(options)
   const hostPid = target.hostPid
   if (Number.isInteger(hostPid) && hostPid > 0) {
-    await stopTree(hostPid, log)
-    await waitFor(async () => !pidAlive(hostPid), PROCESS_WAIT_MS, POLL_MS)
+    // DR-3: a recorded hostPid may have exited and been recycled before the
+    // helper acted; only stop it when the process table still shows DSH.
+    const table = await rt.processTable()
+    const ours = table === null ? true : matchesDshIdentity(target, table.get(hostPid), rt.platform)
+    if (!ours) {
+      log(`pid ${hostPid} no longer is DSH; skipping`)
+    } else {
+      await stopTree(hostPid, log, {
+        ...rt,
+        verify: (row) => matchesDshIdentity(target, row, rt.platform),
+      })
+      await waitFor(async () => !rt.isAlive(hostPid), rt.processWaitMs, rt.pollMs, rt)
+    }
   }
-  await sleep(400)
+  await rt.sleep(400)
 
   const cwd = resolveWorkingDirectory(target.cwd, log)
-  for (let attempt = 1; attempt <= LAUNCH_TRIES; attempt += 1) {
-    log(`launch attempt ${attempt}/${LAUNCH_TRIES}`)
+  for (let attempt = 1; attempt <= rt.launchTries; attempt += 1) {
+    log(`launch attempt ${attempt}/${rt.launchTries}`)
     let child
     try {
-      child = spawn(target.appPath, cliSpawnArgs(target), {
+      child = rt.spawn(target.appPath, cliSpawnArgs(target), {
         detached: true,
         stdio: 'ignore',
         cwd,
-        env: relaunchEnvironment('cli'),
+        env: relaunchEnvironment('cli', rt.env),
         windowsHide: false,
       })
       await onceSpawned(child)
     } catch (error) {
       log(`launch attempt ${attempt} failed: ${error?.message ?? error}`)
-      await sleep(600)
+      await rt.sleep(600)
       continue
     }
     const pid = child.pid
     child.unref()
     log(`relaunched DSH as pid ${pid}`)
-    if (await confirmAlive(async () => pidAlive(pid), CONFIRM_MS)) return 0
-    log(`new instance exited within ${Math.round(CONFIRM_MS / 1000)}s (attempt ${attempt})`)
-    await sleep(600)
+    if (await confirmAlive(async () => rt.isAlive(pid), rt.confirmMs, 250, rt)) return 0
+    log(`new instance exited within ${Math.round(rt.confirmMs / 1000)}s (attempt ${attempt})`)
+    await rt.sleep(600)
   }
   log('relaunch FAILED; start DSH again manually')
   return 1
@@ -831,39 +989,49 @@ try { $window.SetFocus() } catch { }
 exit 0
 `
 
-async function focusRestoredWindow(target, log) {
-  if (!IS_WINDOWS) return
+async function ensureVisibleWindow(pid, rt) {
   try {
-    const table = await processTable()
+    return await new Promise((resolve) => {
+      const child = rt.spawn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          ENSURE_VISIBLE_SCRIPT,
+        ],
+        {
+          stdio: 'ignore',
+          windowsHide: true,
+          env: { ...rt.env, DSH_RESTART_WINDOW_PID: String(pid) },
+        },
+      )
+      child.once('close', (value) => resolve(value ?? 1))
+      child.once('error', () => resolve(1))
+    })
+  } catch {
+    return 1
+  }
+}
+
+export async function focusRestoredWindow(target, log, options = {}) {
+  const rt = createRuntime(options)
+  if (rt.platform !== 'win32') return
+  try {
+    const table = await rt.processTable()
     if (table === null) {
       log('window restore skipped: process table unreadable')
       return
     }
-    const mains = findMainProcesses(target, table)
+    const mains = findMainProcesses(target, table, rt.platform)
     const pid = mains[0]
     if (pid === undefined) return
-    const deadline = Date.now() + WINDOW_VISIBLE_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      const code = await new Promise((resolve) => {
-        const child = spawn(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-Command',
-            ENSURE_VISIBLE_SCRIPT,
-          ],
-          {
-            stdio: 'ignore',
-            windowsHide: true,
-            env: { ...process.env, DSH_RESTART_WINDOW_PID: String(pid) },
-          },
-        )
-        child.once('close', (value) => resolve(value ?? 1))
-        child.once('error', () => resolve(1))
-      })
+    const deadline = rt.now() + rt.windowVisibleTimeoutMs
+    while (rt.now() < deadline) {
+      const code =
+        rt.ensureVisible !== undefined ? await rt.ensureVisible(pid, rt) : await ensureVisibleWindow(pid, rt)
       if (code === 0) {
         log(`restored and focused the window of pid ${pid}`)
         return
@@ -872,7 +1040,7 @@ async function focusRestoredWindow(target, log) {
       // exists but exposes no WindowPattern) or 1 (PowerShell error).  Poll on
       // 3 and 1; give up on 4, which retrying cannot fix.
       if (code === 4) return
-      await sleep(1_000)
+      await rt.sleep(1_000)
     }
     log('could not restore the app window; continuing anyway')
   } catch (error) {

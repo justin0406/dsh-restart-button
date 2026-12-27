@@ -581,4 +581,144 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   console.log('ok: guard probe interval backs off and stays capped')
 }
 
+// ---- DR-9 / DR-10: body errors, body timeout, concurrent restart ----------
+
+function makeCustomReq({ method = 'POST', headers = {}, address = '127.0.0.1' } = {}) {
+  const req = new EventEmitter()
+  req.method = method
+  req.headers = { host: '127.0.0.1:53556', ...headers }
+  req.socket = { remoteAddress: address }
+  req.destroy = () => {}
+  req.resume = () => {}
+  return req
+}
+
+{
+  // readJsonBody propagates a raw stream error unchanged (no classification lies).
+  const req = makeCustomReq()
+  const pending = plugin.readJsonBody(req, 1000)
+  req.emit('error', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+  await assert.rejects(pending, /socket hang up/u)
+  console.log('ok: readJsonBody propagates stream errors unchanged')
+}
+{
+  // A body that never finishes is rejected with body-timeout on its own timer.
+  const req = makeCustomReq()
+  const started = Date.now()
+  await assert.rejects(plugin.readJsonBody(req, 20), /body-timeout/u)
+  assert.ok(Date.now() - started < 1000, 'body timeout fires without waiting for the default 10s')
+  console.log('ok: readJsonBody rejects a stalled body with body-timeout')
+}
+{
+  // Route-level: stream error -> 500 bridge/failed, never 403 bad-token.
+  const req = makeCustomReq({ headers: { origin } })
+  const res = makeRes()
+  const pending = byPath('/api/dsh-restart/restart')(req, res, { id: 'p1' })
+  req.emit('error', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+  await pending
+  assert.equal(res.statusCode, 500)
+  assert.equal(res.json().error.code, 'bridge/failed', 'stream errors must not be reported as bad-token')
+  console.log('ok: request stream error answers 500 bridge/failed instead of 403 bad-token')
+}
+{
+  // Route-level: a stalled body answers 408 bridge/body-timeout (short timeout injected).
+  const timeoutRoutes = []
+  plugin.apply(
+    {
+      webServer: {
+        getOrigin: () => origin,
+        register: (route) => {
+          timeoutRoutes.push(route)
+          return () => {}
+        },
+      },
+      connection: { requestRejection: () => undefined },
+      logger: () => ({ info: () => {}, warn: () => {}, error: () => {} }),
+      effect: (fn) => fn(),
+    },
+    undefined,
+    { bodyTimeoutMs: 25 },
+  )
+  const restartTimeout = timeoutRoutes.find((route) => route.path === '/api/dsh-restart/restart').handler
+  const stalled = makeCustomReq({ headers: { origin } })
+  const stalledRes = makeRes()
+  await restartTimeout(stalled, stalledRes, { id: 'p1' })
+  assert.equal(stalledRes.statusCode, 408)
+  assert.equal(stalledRes.json().error.code, 'bridge/body-timeout')
+  console.log('ok: stalled request body answers 408 bridge/body-timeout (not 403 bad-token)')
+}
+{
+  // Two concurrent POST /restart calls: the first claims the slot, the second
+  // gets alreadyRequested, and the helper is spawned exactly once.
+  const restartRoutes = []
+  const target = {
+    mode: 'desktop',
+    platform: 'darwin',
+    appPath: '/Applications/DeepSeek Harness.app',
+    appId: 'com.deepseek.dsh',
+    mainBinary: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+    mainPid: 4000,
+    hostPid: 4242,
+    launchEnvironment: 'minimal (LaunchServices, clean env)',
+    diagnostics: { platform: 'darwin', reason: null },
+  }
+  let disposeBridge
+  let spawnCalls = 0
+  const spawnedTargets = []
+  plugin.apply(
+    {
+      webServer: {
+        getOrigin: () => origin,
+        register: (route) => {
+          restartRoutes.push(route)
+          return () => {}
+        },
+      },
+      connection: { requestRejection: () => undefined },
+      logger: () => ({ info: () => {}, warn: () => {}, error: () => {} }),
+      effect: (fn) => {
+        disposeBridge = fn()
+        return disposeBridge
+      },
+    },
+    undefined,
+    {
+      detectTarget: () => target,
+      spawnHelper: async (scriptPath, targetPath) => {
+        spawnCalls += 1
+        spawnedTargets.push(targetPath)
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        return { pid: 999999, started: true }
+      },
+    },
+  )
+  const statusHandler = restartRoutes.find((route) => route.path === '/api/dsh-restart/status').handler
+  const restartHandler = restartRoutes.find((route) => route.path === '/api/dsh-restart/restart').handler
+  const statusRes = await callPeer(statusHandler, { method: 'GET', headers: { origin } }, { id: 'p1' })
+  const statusToken = statusRes.json().value.token
+  const post = () =>
+    callPeer(
+      restartHandler,
+      { method: 'POST', headers: { origin }, body: JSON.stringify({ token: statusToken }) },
+      { id: 'p1' },
+    )
+  const [r1, r2] = await Promise.all([post(), post()])
+  assert.equal(r1.statusCode, 202)
+  assert.equal(r2.statusCode, 202)
+  const bodies = [r1.json(), r2.json()]
+  const accepted = bodies.filter((body) => body.value?.accepted === true)
+  const already = bodies.filter((body) => body.value?.alreadyRequested === true)
+  assert.equal(accepted.length, 1, 'exactly one concurrent POST claims the restart slot')
+  assert.equal(already.length, 1, 'the second concurrent POST answers alreadyRequested')
+  assert.equal(accepted[0].value.helperPid, 999999)
+  assert.equal(spawnCalls, 1, 'the helper is spawned only once for two concurrent clicks')
+  for (const targetPath of spawnedTargets) {
+    try {
+      rmSync(targetPath, { force: true })
+    } catch {}
+  }
+  if (typeof disposeBridge === 'function') disposeBridge()
+  console.log('ok: concurrent POST /restart yields one accepted and one alreadyRequested')
+}
+
 console.log('\nALL HOST TESTS PASSED')

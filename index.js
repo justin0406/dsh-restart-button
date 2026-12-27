@@ -34,6 +34,8 @@ const DEFAULT_APP_ID = 'com.deepseek.dsh'
 const MIN_DELAY_MS = 200
 const MAX_DELAY_MS = 10_000
 const MAX_BODY_BYTES = 16 * 1024
+/** A request that stops sending its body must not pin the route forever. */
+const BODY_READ_TIMEOUT_MS = 10_000
 // The helper only needs to write its first log line, but on Windows an
 // Electron-as-node cold start (plus antivirus scanning the binary) can take a
 // couple of seconds; 1.2s made slow machines fail every restart with a false
@@ -310,11 +312,30 @@ function fail(res, status, code, message, extra = {}) {
   sendJson(res, status, { ok: false, error: { code, message }, ...extra })
 }
 
-function readJsonBody(req) {
+/**
+ * Read and parse a JSON object body with a hard size cap and an overall read
+ * timeout (DR-9).  Rejections are classified by `error.message` so the route
+ * guard can answer 400 (`invalid-body`), 408 (`body-timeout`) or 413
+ * (`body-too-large`); any other failure (e.g. a stream `ECONNRESET`) stays an
+ * unexpected error and becomes a 500 `bridge/failed`, never a 403 bad-token.
+ */
+export function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let size = 0
+    let settled = false
     const chunks = []
+    let timer
+    const settle = (error, value) => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+      if (error !== undefined) reject(error)
+      else resolve(value)
+    }
+    timer = setTimeout(() => settle(new Error('body-timeout')), timeoutMs)
     req.on('data', (chunk) => {
+      if (settled) return
       size += chunk.length
       if (size > MAX_BODY_BYTES) {
         // Do not destroy the socket here: `req` and `res` share it, so tearing
@@ -322,29 +343,32 @@ function readJsonBody(req) {
         // reading and let the handler answer; the body is discarded.
         req.removeAllListeners('data')
         if (typeof req.resume === 'function') req.resume()
-        reject(new Error('body-too-large'))
+        settle(new Error('body-too-large'))
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      if (settled) return
       const raw = Buffer.concat(chunks).toString('utf8').trim()
       if (raw === '') {
-        resolve({})
+        settle(undefined, {})
         return
       }
       try {
         const parsed = JSON.parse(raw)
         if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          reject(new Error('invalid-body'))
+          settle(new Error('invalid-body'))
           return
         }
-        resolve(parsed)
+        settle(undefined, parsed)
       } catch {
-        reject(new Error('invalid-body'))
+        settle(new Error('invalid-body'))
       }
     })
-    req.on('error', reject)
+    req.on('error', (error) => {
+      settle(error instanceof Error ? error : new Error('request-stream-error'))
+    })
   })
 }
 
@@ -541,8 +565,14 @@ async function spawnHelper(scriptPath, targetPath, logPath) {
 
 /* -------------------------------------------------------------------- apply */
 
-export function apply(ctx, config) {
+export function apply(ctx, config, deps = {}) {
   const logger = typeof ctx?.logger === 'function' ? ctx.logger(PLUGIN_NAME) : undefined
+  // Test seams (DR-6/DR-10): production callers never pass `deps`; tests can
+  // inject a fake target detector / helper launcher and a short body timeout.
+  const detect = typeof deps.detectTarget === 'function' ? deps.detectTarget : detectTarget
+  const spawnRestartHelper = typeof deps.spawnHelper === 'function' ? deps.spawnHelper : spawnHelper
+  const bodyTimeoutMs =
+    Number.isFinite(deps.bodyTimeoutMs) && deps.bodyTimeoutMs >= 0 ? deps.bodyTimeoutMs : BODY_READ_TIMEOUT_MS
   const log = (level, ...rest) => {
     if (logger !== undefined && typeof logger[level] === 'function') logger[level](...rest)
   }
@@ -564,7 +594,7 @@ export function apply(ctx, config) {
   }
 
   const statusValue = (override) => {
-    const target = detectTarget()
+    const target = detect()
     const resolved = settings(override)
     return {
       ...describeTarget(target),
@@ -581,7 +611,7 @@ export function apply(ctx, config) {
     if (state.restarting) {
       return { status: 202, body: { ok: true, value: { alreadyRequested: true, restarting: true } } }
     }
-    const target = detectTarget()
+    const target = detect()
     const resolved = settings(override)
     if (target.mode === undefined) {
       return {
@@ -613,7 +643,7 @@ export function apply(ctx, config) {
     try {
       const scriptPath = ensureHelperScript()
       const targetPath = writeTargetFile(target, resolved)
-      const started = await spawnHelper(scriptPath, targetPath, resolved.logPath)
+      const started = await spawnRestartHelper(scriptPath, targetPath, resolved.logPath)
       if (!started.started) {
         try {
           unlinkSync(targetPath)
@@ -694,9 +724,16 @@ export function apply(ctx, config) {
       await handler(req, res)
     } catch (error) {
       const message = error?.message
-      const status = message === 'invalid-body' ? 400 : message === 'body-too-large' ? 413 : 500
+      const status =
+        message === 'invalid-body' ? 400 : message === 'body-too-large' ? 413 : message === 'body-timeout' ? 408 : 500
       const code =
-        status === 400 ? 'bridge/invalid-body' : status === 413 ? 'bridge/body-too-large' : 'bridge/failed'
+        status === 400
+          ? 'bridge/invalid-body'
+          : status === 413
+            ? 'bridge/body-too-large'
+            : status === 408
+              ? 'bridge/body-timeout'
+              : 'bridge/failed'
       fail(res, status, code, 'The restart bridge could not handle this request.')
       log('warn', 'bridge request failed', error)
     }
@@ -726,12 +763,10 @@ export function apply(ctx, config) {
           async (req, res) => {
             let body = {}
             if (req.method === 'POST') {
-              try {
-                body = await readJsonBody(req)
-              } catch (error) {
-                if (error?.message === 'invalid-body' || error?.message === 'body-too-large') throw error
-                body = {}
-              }
+              // Let every rejection reach the guard: malformed/oversized/timed-out
+              // bodies and stream errors keep their own status instead of being
+              // swallowed into `{}` and misreported as a bad token (DR-9).
+              body = await readJsonBody(req, bodyTimeoutMs)
             }
             // The token is defence in depth on top of isTrustedRequest: it stops
             // a cross-site form post from a browser that sends neither `Origin`

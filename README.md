@@ -146,17 +146,19 @@ to 200–10000 ms.
 | 403 | `bridge/forbidden` | peer, `Host`, `Sec-Fetch-Site` or `Origin` is not trusted |
 | 403 | `bridge/bad-token` | the `token` from `GET /status` is missing or wrong |
 | 405 | `bridge/method-not-allowed` | the restart endpoint was called with something other than POST |
+| 408 | `bridge/body-timeout` | request body was not fully received within 10 s |
 | 409 | `restart/unsupported` | this process cannot restart itself; `diagnostics` says why |
 | 413 | `bridge/body-too-large` | body exceeded 16 KiB |
 | 500 | `restart/spawn-failed` | the helper process could not be spawned |
 | 500 | `restart/helper-exited` | the helper died before writing its first log line |
-| 500 | `bridge/failed` | the route handler threw; the reason is in the plugin log |
+| 500 | `bridge/failed` | the route handler threw (including request stream errors); the reason is in the plugin log |
 
 ### Security
 
-Loopback peers only; the `Host` header must be a loopback name; `sec-fetch-site: cross-site` is
-rejected; `Origin` must be absent, `null`, `dsh-app://app`, or `webServer.getOrigin()`; mutating calls
-must be POST; bodies are capped at 16 KiB. On top of that, `POST /restart` must echo the `token` that
+Loopback peers only; the `Host` header must be present and a loopback name (missing or empty is
+rejected); `sec-fetch-site: cross-site` is rejected; `Origin` must be absent, `dsh-app://app`, or
+`webServer.getOrigin()` (an opaque `Origin: null` is rejected); mutating calls must be POST; bodies
+are capped at 16 KiB and must arrive within 10 s. On top of that, `POST /restart` must echo the `token` that
 `GET /status` just handed out — that closes the remaining hole for browsers that send neither
 `Origin` nor `Sec-Fetch-Site` (Safari before 16.4), where a cross-site form post would otherwise look
 like a same-origin request. Requests from the LAN or a phone browser get 403.

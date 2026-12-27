@@ -127,16 +127,18 @@ Electron 主进程（shell）监工 host 子进程，把**任何**非自己发�
 | 403 | `bridge/forbidden` | 对端、`Host`、`Sec-Fetch-Site` 或 `Origin` 不受信 |
 | 403 | `bridge/bad-token` | 缺少或回传了错误的 `token` |
 | 405 | `bridge/method-not-allowed` | 重启端点用了 POST 以外的方法 |
+| 408 | `bridge/body-timeout` | 请求体未在 10 秒内完整送达 |
 | 409 | `restart/unsupported` | 本进程无法自行重启，`diagnostics` 给出原因 |
 | 413 | `bridge/body-too-large` | 请求体超过 16 KiB |
 | 500 | `restart/spawn-failed` | 助手进程无法启动 |
 | 500 | `restart/helper-exited` | 助手在写出第一行日志前就退出了 |
-| 500 | `bridge/failed` | 路由处理器抛出异常，具体原因见插件日志 |
+| 500 | `bridge/failed` | 路由处理器抛出异常（含请求流错误），具体原因见插件日志 |
 
 ### 安全约束
 
-只接受回环地址；`Host` 头必须是回环名；拒绝 `sec-fetch-site: cross-site`；`Origin` 只允许缺省、
-`null`、`dsh-app://app` 或 `webServer.getOrigin()`；写操作只接受 POST；请求体上限 16 KiB。
+只接受回环地址；`Host` 头必须存在且是回环名（缺失/为空直接拒绝）；拒绝 `sec-fetch-site: cross-site`；
+`Origin` 只允许缺省、`dsh-app://app` 或 `webServer.getOrigin()`（不透明的 `Origin: null` 拒绝）；
+写操作只接受 POST；请求体上限 16 KiB 且必须在 10 秒内送达。
 此外 `POST /restart` 必须回传 `GET /status` 下发的 `token`——这补上了最后一种情况：既不发送
 `Origin` 也不发送 `Sec-Fetch-Site` 的浏览器（Safari 16.4 之前）里，跨站表单 POST 会被当成同源请求。
 局域网/手机浏览器访问会被 403 拒绝。
