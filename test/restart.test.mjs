@@ -354,6 +354,214 @@ try {
   console.log('ok: Windows quit path stops at the polite close when the app exits')
 }
 
+/* -------------------------------------------------- Windows fast path (DR-12) */
+
+// Descendant taskkills run concurrently, and the root (host) only after them.
+// A serial implementation would await the first capture forever here.
+{
+  const calls = []
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('taskkill calls ran serially (DR-12)')), 1_000)
+  })
+  const table = new Map([
+    [100, { ppid: 4, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+    [200, { ppid: 100, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+    [300, { ppid: 100, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+    [400, { ppid: 100, executable: 'C:\\Apps\\DSH\\DSH.exe', args: '' }],
+  ])
+  let stopped
+  try {
+    stopped = await Promise.race([
+      restart.stopTree(100, () => {}, {
+        platform: 'win32',
+        processTable: async () => table,
+        capture: (command, args) => {
+          calls.push([command, ...args])
+          if (calls.length === 3) release()
+          return gate
+        },
+      }),
+      timeout,
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+  assert.deepEqual(stopped, [200, 300, 400, 100], 'descendants are reported leaves-first, root last')
+  assert.deepEqual(calls, [
+    ['taskkill', '/PID', '200', '/F'],
+    ['taskkill', '/PID', '300', '/F'],
+    ['taskkill', '/PID', '400', '/F'],
+    ['taskkill', '/PID', '100', '/F'],
+  ], 'leaf taskkills start together and the root is stopped after all of them')
+  console.log('ok: Windows descendant taskkills run concurrently, root last, never /T (DR-12)')
+}
+
+// recordedProcessesGone: needs both recorded pids; one survivor means "not gone".
+{
+  const target = { mainPid: 100, hostPid: 555 }
+  assert.equal(restart.recordedProcessesGone({}, () => true), null, 'no pids recorded → unknown')
+  assert.equal(restart.recordedProcessesGone({ mainPid: 100 }, () => true), null, 'only mainPid recorded → fall back to table')
+  assert.equal(restart.recordedProcessesGone({ mainPid: 100, hostPid: 0 }, () => true), null)
+  assert.equal(restart.recordedProcessesGone({ mainPid: 0, hostPid: 555 }, () => true), null)
+  assert.equal(restart.recordedProcessesGone({ mainPid: '100', hostPid: 555 }, () => true), null)
+  assert.equal(restart.recordedProcessesGone(target, (pid) => pid === 100), false, 'shell alive → not gone')
+  assert.equal(restart.recordedProcessesGone(target, (pid) => pid === 555), false, 'host alive → not gone')
+  assert.equal(restart.recordedProcessesGone(target, () => false), true, 'both gone → exited')
+  assert.equal(restart.recordedProcessesGone({ mainPid: 100, hostPid: 100 }, () => false), true)
+  console.log('ok: recordedProcessesGone treats recorded shell+host pids as the Windows liveness probe')
+}
+
+// Polite close on Windows: the quit-grace wait probes the recorded pids
+// without reading the PowerShell/CIM process table at all.
+{
+  const calls = []
+  const logs = []
+  let clock = 0
+  let tableReads = 0
+  const alive = new Set([100, 555])
+  const rt = {
+    platform: 'win32',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    isAlive: (pid) => alive.has(pid),
+    processTable: async () => {
+      tableReads += 1
+      return new Map()
+    },
+    capture: async (command, args) => {
+      calls.push([command, ...args])
+      if (command === 'taskkill' && args.length === 2) {
+        alive.delete(100)
+        alive.delete(555)
+      }
+      return ''
+    },
+    quitGraceMs: 8_000,
+  }
+  await restart.requestQuit({ mainPid: 100, hostPid: 555, appPath: 'C:\\Apps\\DSH\\DSH.exe' }, (line) => logs.push(line), rt)
+  assert.deepEqual(calls, [['taskkill', '/PID', '100']])
+  assert.equal(tableReads, 0, 'the polite wait must not read the process table')
+  assert.ok(logs.some((line) => line.includes('main process exited after the close request')))
+  console.log('ok: Windows polite-close wait uses recorded pid liveness, not the process table (DR-12)')
+}
+
+// Both the shell and the host have to disappear before the polite wait ends.
+{
+  let clock = 0
+  let tableReads = 0
+  const deadAt = new Map([
+    [100, 250],
+    [555, 1000],
+  ])
+  const rt = {
+    platform: 'win32',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    isAlive: (pid) => clock < (deadAt.get(pid) ?? 0),
+    processTable: async () => {
+      tableReads += 1
+      return new Map()
+    },
+    capture: async () => '',
+    quitGraceMs: 8_000,
+  }
+  await restart.requestQuit({ mainPid: 100, hostPid: 555, appPath: 'C:\\Apps\\DSH\\DSH.exe' }, () => {}, rt)
+  assert.equal(tableReads, 0)
+  assert.equal(clock, 1_000, 'still waiting while the host pid is alive, exits right when it dies')
+  console.log('ok: Windows polite wait requires both shell and host pids to be gone (DR-12)')
+}
+
+// Full Windows desktop restart: polite close → grace → shell first → host tree
+// (leaves concurrent) → exit wait via recorded pids → settle → launch → confirm.
+// Every process-table read happens only after the grace period: the 8 s wait
+// costs zero PowerShell+CIM spawns.
+{
+  const logs = []
+  const events = []
+  const tableReadsAt = []
+  let clock = 0
+  const alive = new Set([100, 555, 556])
+  let launched = false
+  const appPath = 'C:\\Apps\\DSH\\DSH.exe'
+  const appRow = { ppid: 4, executable: appPath, args: '' }
+  const workerRow = { ppid: 555, executable: 'C:\\Apps\\DSH\\resources\\worker.exe', args: 'worker' }
+  const fakeChild = {
+    once: (event, cb) => {
+      if (event === 'spawn') queueMicrotask(cb)
+    },
+    unref: () => {},
+  }
+  const rt = {
+    platform: 'win32',
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms
+    },
+    isAlive: (pid) => alive.has(pid),
+    processTable: async () => {
+      tableReadsAt.push(clock)
+      const table = new Map()
+      for (const pid of alive) {
+        if (pid === 100 || pid === 555) table.set(pid, appRow)
+        else if (pid === 556) table.set(pid, workerRow)
+      }
+      if (launched) table.set(700, appRow)
+      return table
+    },
+    capture: async (command, args) => {
+      events.push({ command, args: [...args], at: clock })
+      if (command === 'taskkill' && args[0] === '/PID' && args[2] === '/F') alive.delete(Number(args[1]))
+      return ''
+    },
+    spawn: () => {
+      launched = true
+      alive.add(700)
+      return fakeChild
+    },
+    ensureVisible: async () => 0,
+    env: {},
+    quitGraceMs: 8_000,
+    quitWaitMs: 5_000,
+    settleMs: 2_000,
+    pauseMs: 0,
+    launchWaitMs: 1_000,
+    launchTries: 2,
+    confirmMs: 500,
+    windowVisibleTimeoutMs: 5_000,
+  }
+  const target = { mode: 'desktop', appPath, appId: null, mainPid: 100, hostPid: 555 }
+  const code = await restart.restartDesktop(target, (line) => logs.push(line), rt)
+  assert.equal(code, 0, `restart must succeed:\n${logs.join('\n')}`)
+  assert.deepEqual(events.map((e) => e.args), [
+    ['/PID', '100'],
+    ['/PID', '100', '/F'],
+    ['/PID', '556', '/F'],
+    ['/PID', '555', '/F'],
+  ], 'polite close → shell /F → worker /F → host /F')
+  assert.ok(events.every((e) => !e.args.includes('/T')), 'no taskkill /T anywhere')
+  const shellEvent = events.find((e) => e.args[1] === '100' && e.args[2] === '/F')
+  const hostEvent = events.find((e) => e.args[1] === '555' && e.args[2] === '/F')
+  assert.ok(shellEvent && hostEvent && events.indexOf(shellEvent) < events.indexOf(hostEvent), 'shell is killed before its host')
+  assert.equal(shellEvent.at, 8_000, 'forced teardown starts after QUIT_GRACE_MS')
+  assert.ok(tableReadsAt.length > 0)
+  assert.ok(
+    tableReadsAt.every((at) => at >= 8_000),
+    `no process-table reads during the polite wait (reads at ${tableReadsAt.join(',')})`,
+  )
+  assert.ok(logs.some((line) => line.includes('relaunched C:\\Apps\\DSH\\DSH.exe')))
+  assert.ok(logs.some((line) => line.includes('restored and focused the window of pid 700')))
+  console.log('ok: Windows desktop restart uses pid liveness during waits; table only at decision points (DR-12)')
+}
+
 // Window restore: keep polling on exit code 3 (window not there yet), succeed
 // on 0, and give up immediately on 4 (no WindowPattern).
 {
