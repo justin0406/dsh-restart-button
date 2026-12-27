@@ -492,7 +492,9 @@ console.log('ok: loopback host checks accept real loopback only')
     const plistText = (id) =>
       `<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>${id}</string></dict></plist>`
     writeFileSync(plistPath, plistText('com.example.one'))
-    const execPath = join(bundle, 'Contents', 'MacOS', 'DeepSeek Harness')
+    // 这段模拟的是 darwin 目标：macOS 路径分隔符恒为 `/`。在 Windows runner 上
+    // join() 会产出反斜杠，导致 stripContentsMacOS 匹配不到 app bundle 而假失败。
+    const execPath = `${bundle.replace(/\\/g, '/')}/Contents/MacOS/DeepSeek Harness`
     const options = {
       env: { ELECTRON_RUN_AS_NODE: '1' },
       argv: [execPath, '/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js'],
