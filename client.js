@@ -34,6 +34,7 @@ window.__ModuleLoader__.load({
       'error.token': '校验失败：请关闭弹窗后重新点击按钮再试。',
       'error.spawn': '助手启动失败，未能执行重启。',
       'error.helper': '重启助手异常退出，本次未执行重启；详情见主机日志。',
+      'error.alreadyFinished': '上一次重启请求已结束，但进程没有更换（重启未生效），请重新点击「重启」。',
       'error.reloadTimeout': '等待超时，请手动刷新页面或重新打开应用。',
       'error.generic': '重启失败。',
     }
@@ -59,6 +60,7 @@ window.__ModuleLoader__.load({
       'error.token': 'Verification failed: close the dialog and click the button again.',
       'error.spawn': 'The helper could not be started, so nothing was restarted.',
       'error.helper': 'The restart helper exited before doing anything; see the host log for details.',
+      'error.alreadyFinished': 'The previous restart request ended without replacing the process. Please try restarting again.',
       'error.reloadTimeout': 'Timed out. Reload the page or reopen the app manually.',
       'error.generic': 'Restart failed.',
     }
@@ -145,7 +147,10 @@ window.__ModuleLoader__.load({
       return typeof message === 'string' && message !== '' ? message : t('error.generic')
     }
 
-    const watchForReplacement = (t, previousHostPid, gen) => {
+    // `watchIdle` 用于 202 alreadyRequested（另一个标签页/上一轮已发起）：此时宿主
+    // 可能早已放行守卫（helper 快速退出），若 status 报 restarting=false 且 hostPid
+    // 未变，说明那次重启没有生效——立即报错，不要空等 120s 超时。
+    const watchForReplacement = (t, previousHostPid, gen, { watchIdle = false } = {}) => {
       const startedAt = Date.now()
       const tick = async () => {
         if (gen !== generation) return // operation was cancelled
@@ -155,12 +160,21 @@ window.__ModuleLoader__.load({
         }
         try {
           const result = await callBridge('status', {})
+          if (gen !== generation) return
           const value = result.body?.value
-          if (result.status === 200 && value !== undefined && value.hostPid !== previousHostPid) {
-            window.location.reload()
-            return
+          if (result.status === 200 && value !== undefined) {
+            if (value.hostPid !== previousHostPid) {
+              window.location.reload()
+              return
+            }
+            if (watchIdle && value.restarting !== true) {
+              clearTimers()
+              patch({ phase: 'error', error: t('error.alreadyFinished'), errorDetail: 'restart/already-finished', slow: false })
+              return
+            }
           }
         } catch {}
+        if (gen !== generation) return
         pollTimer = setTimeout(tick, POLL_MS)
       }
       pollTimer = setTimeout(tick, POLL_MS)
@@ -194,12 +208,13 @@ window.__ModuleLoader__.load({
         })
         return
       }
+      const alreadyRequested = result.body?.value?.alreadyRequested === true
       patch({ phase: 'waiting' })
       slowTimer = setTimeout(() => {
         if (gen !== generation) return
         if (store.phase === 'waiting') patch({ slow: true })
       }, SLOW_HINT_MS)
-      watchForReplacement(t, previousHostPid, gen)
+      watchForReplacement(t, previousHostPid, gen, { watchIdle: alreadyRequested })
     }
 
     const openDialog = async (t) => {
@@ -263,7 +278,7 @@ window.__ModuleLoader__.load({
     }
 
     const FooterAction = (props) => {
-      useSyncExternalStore(ctxLocale.subscribe.bind(ctxLocale), () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
+      useSyncExternalStore(subscribeLocale, getLocaleActive, getLocaleActive)
       const state = useSyncExternalStore(subscribe, snapshot, snapshot)
       const t = ctxLocale.bind(NS)
       const compact = props?.wide === false
@@ -345,7 +360,7 @@ window.__ModuleLoader__.load({
       )
 
     const Dialog = () => {
-      useSyncExternalStore(ctxLocale.subscribe.bind(ctxLocale), () => ctxLocale.getSnapshot().active, () => ctxLocale.getSnapshot().active)
+      useSyncExternalStore(subscribeLocale, getLocaleActive, getLocaleActive)
       const state = useSyncExternalStore(subscribe, snapshot, snapshot)
       const t = ctxLocale.bind(NS)
       const open = state.open === true
@@ -479,11 +494,17 @@ window.__ModuleLoader__.load({
     /* ----------------------------------------------------------------- apply */
 
     let ctxLocale
+    // 在 apply() 里绑定一次并复用：每次 render 现调 .bind() 会产生新函数引用，
+    // useSyncExternalStore 会因此每次渲染都退订重订（changelog 2.4.1 要的稳定引用）。
+    let subscribeLocale
+    let getLocaleActive
 
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctxLocale = ctx.locale
+        subscribeLocale = ctx.locale.subscribe.bind(ctx.locale)
+        getLocaleActive = () => ctxLocale.getSnapshot().active
 
         ctx.effect(() => {
           const offZh = ctx.locale.register(NS, 'zh', zh)

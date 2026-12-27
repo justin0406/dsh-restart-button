@@ -388,4 +388,14 @@ assert.equal(probe.status, 0, `probe failed: ${probe.stderr}`)
 assert.equal(probe.stdout.trim(), '1234:2500')
 console.log('ok: timing knobs honour DSH_RESTART_* overrides')
 
+// DR-2: only plain bundle identifiers may be interpolated into the osascript
+// AppleScript source; anything else is skipped before spawning.
+for (const good of ['com.deepseek.dsh', 'com.justin.wechatauto', 'a_b-c.1']) {
+  assert.equal(restart.isSafeBundleId(good), true, good)
+}
+for (const bad of ['', 'com.evil" & quit', 'com.x\nto quit', 'com.a;b', 'com.a b', null, undefined, 42]) {
+  assert.equal(restart.isSafeBundleId(bad), false, String(bad))
+}
+console.log('ok: bundle id whitelist rejects anything but plain identifiers')
+
 console.log('\nALL RESTART UNIT TESTS PASSED')

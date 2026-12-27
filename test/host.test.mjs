@@ -3,6 +3,9 @@
 // the 409 path keep the helper out of the picture); the restart state machine
 // itself is covered by restart.test.mjs and helper.test.mjs.
 import { EventEmitter } from 'node:events'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert'
 
 const plugin = await import(new URL('../index.js', import.meta.url).href)
@@ -34,7 +37,12 @@ assert.deepEqual(
   routes.map((route) => `${route.kind} ${route.path}`),
   ['exact /api/dsh-restart/status', 'exact /api/dsh-restart/restart'],
 )
-console.log('ok: bridge routes registered')
+assert.deepEqual(
+  routes.map((route) => route.auth),
+  ['required', 'required'],
+  'routes must explicitly require DSH authentication instead of relying on the host default',
+)
+console.log('ok: bridge routes registered with explicit auth: required')
 
 const byPath = (path) => routes.find((route) => route.path === path).handler
 
@@ -74,6 +82,16 @@ function makeRes() {
 async function call(path, requestOptions) {
   const res = makeRes()
   const pending = byPath(path)(makeReq(requestOptions), res)
+  if (pending !== undefined) await pending
+  for (let round = 0; round < 20 && res.statusCode === 0; round += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  return res
+}
+
+async function callPeer(handler, requestOptions, peer) {
+  const res = makeRes()
+  const pending = handler(makeReq(requestOptions), res, peer)
   if (pending !== undefined) await pending
   for (let round = 0; round < 20 && res.statusCode === 0; round += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5))
@@ -220,6 +238,17 @@ res = await call('/api/dsh-restart/status', { method: 'GET', headers: { origin }
 assert.equal(res.statusCode, 200)
 console.log('ok: same-origin request is trusted')
 
+res = await call('/api/dsh-restart/status', { method: 'GET', headers: { host: undefined } })
+assert.equal(res.statusCode, 403, 'a missing Host header must be rejected, not skipped')
+assert.equal(res.json().error.code, 'bridge/forbidden')
+res = await call('/api/dsh-restart/status', { method: 'GET', headers: { host: '' } })
+assert.equal(res.statusCode, 403, 'an empty Host header must be rejected')
+console.log('ok: missing or empty Host header is rejected')
+
+res = await call('/api/dsh-restart/status', { method: 'GET', headers: { origin: 'null' } })
+assert.equal(res.statusCode, 403, 'Origin: null (opaque origin) must be rejected')
+console.log('ok: opaque Origin: null is rejected')
+
 // The host's own gate runs first: whatever DSH would refuse never reaches the
 // bridge, even when the caller is loopback and carries no Origin at all.
 rejection = 401
@@ -342,6 +371,17 @@ assert.equal(res.statusCode, 403)
 assert.equal(res.json().error.code, 'bridge/forbidden')
 console.log('ok: an admitted Peer is the gate; the loopback fence still applies')
 
+// `peer == null` (undefined OR null) means "no Peer": both must fall through to
+// the explicit connection gate. A null Peer must never read as admitted.
+rejection = 401
+res = await callPeer(byPath('/api/dsh-restart/status'), { method: 'GET', headers: { origin } }, null)
+assert.equal(res.statusCode, 401, 'a null Peer must consult the connection gate')
+assert.equal(res.json().error.code, 'bridge/unauthorized')
+rejection = undefined
+res = await callPeer(byPath('/api/dsh-restart/status'), { method: 'GET', headers: { origin } }, null)
+assert.equal(res.statusCode, 200, 'a null Peer admitted by the connection gate is accepted')
+console.log('ok: null Peer is treated like an absent Peer and re-checked by the connection gate')
+
 // ---- restart route --------------------------------------------------------
 
 res = await call('/api/dsh-restart/restart', { method: 'GET' })
@@ -436,7 +476,47 @@ console.log('ok: helper task file shape and node-mode diagnostics')
 // it exactly like the peer check does.
 assert.equal(plugin.isTrustedRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '0.0.0.0:53556' } }, webServer), false)
 assert.equal(plugin.isTrustedRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '[::1]:53556' } }, webServer), true)
+assert.equal(plugin.isTrustedRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: {} }, webServer), false)
+assert.equal(
+  plugin.isTrustedRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:53556', origin: 'null' } }, webServer),
+  false,
+)
 console.log('ok: loopback host checks accept real loopback only')
+
+// ---- Info.plist memoization (DR-8) ----------------------------------------
+{
+  const bundle = mkdtempSync(join(tmpdir(), 'dsh-restart-plist-'))
+  try {
+    mkdirSync(join(bundle, 'Contents', 'MacOS'), { recursive: true })
+    const plistPath = join(bundle, 'Contents', 'Info.plist')
+    const plistText = (id) =>
+      `<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>${id}</string></dict></plist>`
+    writeFileSync(plistPath, plistText('com.example.one'))
+    const execPath = join(bundle, 'Contents', 'MacOS', 'DeepSeek Harness')
+    const options = {
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+      argv: [execPath, '/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js'],
+      pid: 4242,
+      ppid: 4000,
+      platform: 'darwin',
+      execPath,
+    }
+    const first = plugin.detectTarget(options)
+    assert.equal(first.appId, 'com.example.one')
+    assert.equal(plugin.detectTarget(options).appId, 'com.example.one', 'unchanged Info.plist is served from cache')
+    writeFileSync(plistPath, plistText('com.example.two-changed-size'))
+    assert.equal(
+      plugin.detectTarget(options).appId,
+      'com.example.two-changed-size',
+      'changing Info.plist must invalidate the cache',
+    )
+    rmSync(plistPath)
+    assert.equal(plugin.detectTarget(options).appId, 'com.deepseek.dsh', 'missing Info.plist falls back to the default')
+    console.log('ok: Info.plist lookups are memoized and invalidated on file changes')
+  } finally {
+    rmSync(bundle, { recursive: true, force: true })
+  }
+}
 
 // ---- restart guard ----------------------------------------------------------
 // 旧实现是固定 90s 定时器，短于 helper 最坏路径（QUIT_WAIT 90s + 多轮启动确认），
@@ -464,6 +544,39 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   assert.equal(state.restarting, false, 'a wedged helper must not hold the guard forever (hard cap)')
   clearTimeout(state.guardTimer)
   console.log('ok: guard hard cap releases even when the helper never exits')
+}
+
+{
+  // DR-1: with default knobs the first probe must happen after ~250ms, not 15s,
+  // so a helper that already exited frees the slot promptly.
+  const state = { restarting: true, guardTimer: undefined }
+  plugin.armRestartGuard(state, 424242, { isAlive: () => false })
+  await sleep(80)
+  assert.equal(state.restarting, true, 'the first probe keeps a short 250ms grace period')
+  await sleep(400)
+  assert.equal(state.restarting, false, 'an exited helper must release the guard on the first short tick, not after 15s')
+  clearTimeout(state.guardTimer)
+  console.log('ok: guard first tick is short (~250ms) and releases an exited helper promptly')
+}
+
+{
+  // The probe interval grows exponentially while the helper stays alive, capped at tickMs.
+  const state = { restarting: true, guardTimer: undefined }
+  let probes = 0
+  plugin.armRestartGuard(state, 424242, {
+    tickMs: 20,
+    firstTickMs: 5,
+    maxGuardMs: 500,
+    isAlive: () => {
+      probes += 1
+      return true
+    },
+  })
+  await sleep(120)
+  assert.ok(probes >= 3 && probes <= 8, `expected backed-off probes capped at tickMs, got ${probes}`)
+  assert.equal(state.restarting, true)
+  clearTimeout(state.guardTimer)
+  console.log('ok: guard probe interval backs off and stays capped')
 }
 
 console.log('\nALL HOST TESTS PASSED')

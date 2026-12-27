@@ -20,7 +20,7 @@
  * in Node mode, where it exited within ~100ms without opening a window.
  */
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { platform as osPlatform, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -64,8 +64,13 @@ import {
  */
 const HELPER_MAX_GUARD_MS =
   QUIT_WAIT_MS + SETTLE_MS + PAUSE_MS + (LAUNCH_TRIES + 2) * (LAUNCH_WAIT_MS + CONFIRM_MS) + 30_000
-/** 守卫续期粒度：每次到期先探测 helper 是否仍在运行，存活则续期。 */
+/** 守卫续期上限：每次到期先探测 helper 是否仍在运行，存活则续期。 */
 const GUARD_TICK_MS = 15_000
+/**
+ * 首次探测间隔：helper 常在几百毫秒内退出（重拉失败、平台不支持、用户提前关掉 App），
+ * 先用短间隔尽快释放守卫，再指数退避到 GUARD_TICK_MS，避免成功后白白空转。
+ */
+const GUARD_FIRST_TICK_MS = 250
 
 /**
  * Restart guard: releases `state.restarting` only once the helper has actually
@@ -74,19 +79,22 @@ const GUARD_TICK_MS = 15_000
  */
 export function armRestartGuard(state, helperPid, {
   tickMs = GUARD_TICK_MS,
+  firstTickMs = Math.min(GUARD_FIRST_TICK_MS, tickMs),
   maxGuardMs = HELPER_MAX_GUARD_MS,
   isAlive = pidAlive,
 } = {}) {
   const deadline = Date.now() + maxGuardMs
+  let delay = firstTickMs
   const arm = () => {
     clearTimeout(state.guardTimer)
     state.guardTimer = setTimeout(() => {
       if (Date.now() < deadline && isAlive(helperPid)) {
+        delay = Math.min(tickMs, delay * 2)
         arm()
         return
       }
       state.restarting = false
-    }, tickMs)
+    }, delay)
     state.guardTimer.unref?.()
   }
   arm()
@@ -131,12 +139,26 @@ function stripContentsMacOS(execPath) {
   return match === null ? undefined : match[1]
 }
 
+// Info.plist 解析结果按 appPath 记忆化（`/status` 轮询期间每 1.2s 调一次 detectTarget，
+// 没必要重复读盘）；mtime/size 变化或读取失败时失效重读。
+const plistCache = new Map()
+
 function readPlistString(appPath, key) {
+  const path = join(appPath, 'Contents', 'Info.plist')
   try {
-    const text = readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8')
-    const match = new RegExp(`<key>${key}</key>\\s*<string>([^<]+)</string>`).exec(text)
-    return match === null ? undefined : match[1]
+    const info = statSync(path)
+    let entry = plistCache.get(appPath)
+    if (entry === undefined || entry.mtimeMs !== info.mtimeMs || entry.size !== info.size) {
+      entry = { mtimeMs: info.mtimeMs, size: info.size, text: readFileSync(path, 'utf8'), values: new Map() }
+      plistCache.set(appPath, entry)
+    }
+    if (entry.values.has(key)) return entry.values.get(key)
+    const match = new RegExp(`<key>${key}</key>\\s*<string>([^<]+)</string>`).exec(entry.text)
+    const value = match === null ? undefined : match[1]
+    entry.values.set(key, value)
+    return value
   } catch {
+    plistCache.delete(appPath)
     return undefined
   }
 }
@@ -339,16 +361,18 @@ export function isTrustedRequest(req, webServer) {
   const address = req.socket?.remoteAddress
   if (!isLoopbackAddress(address)) return false
   const host = req.headers?.host
-  if (typeof host === 'string' && host !== '') {
-    let hostname = host
-    const bracket = /^\[([^\]]+)\]/.exec(host)
-    if (bracket !== null) hostname = bracket[1]
-    else hostname = host.split(':')[0]
-    if (!LOOPBACK_HOSTS.has(`${hostname}`.toLowerCase())) return false
-  }
+  // Host 缺失/为空直接拒绝（与 DSH 自身的 isTrustedApiRequest 对齐），不能跳过校验。
+  if (typeof host !== 'string' || host === '') return false
+  let hostname = host
+  const bracket = /^\[([^\]]+)\]/.exec(host)
+  if (bracket !== null) hostname = bracket[1]
+  else hostname = host.split(':')[0]
+  if (!LOOPBACK_HOSTS.has(`${hostname}`.toLowerCase())) return false
   if (req.headers?.['sec-fetch-site'] === 'cross-site') return false
   const origin = req.headers?.origin
-  if (typeof origin === 'string' && origin !== '' && origin !== 'null') {
+  if (typeof origin === 'string' && origin !== '') {
+    // `Origin: null` 来自沙箱 iframe / file: 等不透明来源，一律拒绝（不再当缺失处理）。
+    if (origin === 'null') return false
     return ownOrigins(webServer).has(origin)
   }
   return true
@@ -416,7 +440,24 @@ function ensureHelperScript() {
   if (!existsSync(HELPER_SOURCE)) throw new Error(`helper script missing: ${HELPER_SOURCE}`)
   mkdirSync(HELPER_DIRECTORY, { recursive: true })
   const destination = join(HELPER_DIRECTORY, 'restart.mjs')
-  copyFileSync(HELPER_SOURCE, destination)
+  const source = readFileSync(HELPER_SOURCE)
+  let current
+  try {
+    current = readFileSync(destination)
+  } catch {}
+  if (current !== undefined && current.equals(source)) return destination
+  // 内容有变化才写：先落到同目录临时文件再 rename 原子替换，
+  // 避免直接覆盖其它实例正在读取/执行的助手脚本。
+  const staging = `${destination}.${process.pid}.${Date.now()}.tmp`
+  writeFileSync(staging, source)
+  try {
+    renameSync(staging, destination)
+  } catch (error) {
+    try {
+      unlinkSync(staging)
+    } catch {}
+    throw error
+  }
   return destination
 }
 
@@ -636,7 +677,7 @@ export function apply(ctx, config) {
     // adds a second, weaker copy of the same gate that can disagree with the
     // real one. Hosts that do not authorize routes (0.2) pass no Peer and get
     // the explicit connection gate instead.
-    const rejection = peer === undefined ? requestRejection(connection, req) : undefined
+    const rejection = peer == null ? requestRejection(connection, req) : undefined
     if (rejection !== undefined) {
       fail(res, rejection, 'bridge/unauthorized', 'This request did not come from the DSH window that owns this instance.')
       return
@@ -669,6 +710,8 @@ export function apply(ctx, config) {
       webServer.register({
         kind: 'exact',
         path: `${ROUTE_PREFIX}/status`,
+        // 显式声明认证要求，不把安全属性寄存在宿主默认值上（0.3 默认即 required）。
+        auth: 'required',
         handler: guard(async (_req, res) => {
           ok(res, statusValue())
         }, { mutating: false }),
@@ -678,6 +721,7 @@ export function apply(ctx, config) {
       webServer.register({
         kind: 'exact',
         path: `${ROUTE_PREFIX}/restart`,
+        auth: 'required',
         handler: guard(
           async (req, res) => {
             let body = {}
